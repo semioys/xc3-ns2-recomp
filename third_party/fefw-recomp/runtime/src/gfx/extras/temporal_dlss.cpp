@@ -164,13 +164,14 @@ public:
         // The mode: kept while the input size stays in its dynamic range (the game may change its render size per frame), else the one
         // whose scale is nearest the actual ratio and whose range holds the input (DLAA at the same size).
         const bool same_out = f.out.width == last_out_.width && f.out.height == last_out_.height;
+        const bool same_color = f.hdr == last_hdr_ && f.auto_exposure == last_auto_exp_;
         const uint32_t epoch = g_dlss_preset_epoch.load(std::memory_order_acquire);
-        if (epoch != preset_epoch_ && last_mode_ != sl::DLSSMode::eCount && same_out && in_range(range_, f.render)) {   // [dlss] preset changed live
+        if (epoch != preset_epoch_ && last_mode_ != sl::DLSSMode::eCount && same_out && same_color && in_range(range_, f.render)) {   // [dlss] preset changed live
             preset_epoch_ = epoch;
-            if (s.set_options(vp, options(last_mode_, f.out)) != sl::Result::eOk) return fail("slDLSSSetOptions");
+            if (s.set_options(vp, options(last_mode_, f.out, f.hdr, f.auto_exposure)) != sl::Result::eOk) return fail("slDLSSSetOptions");
             NXLOG_I(kTag, "%s: model preset %s (mode %s)", name(), dlss_preset_in_mode(last_mode_).c_str(), mode_name(last_mode_));
         }
-        if (!same_out || !in_range(range_, f.render)) {
+        if (!same_out || !same_color || !in_range(range_, f.render)) {
             preset_epoch_ = epoch;
             sl::DLSSMode m = sl::DLSSMode::eDLAA;
             Range rg{f.out.width, f.out.height, f.out.width, f.out.height};
@@ -183,7 +184,7 @@ public:
                 bool best_holds = false;
                 for (const auto& k : kModes) {
                     Range kr;
-                    if (!range_for(s, k.m, f.out, &kr)) continue;
+                    if (!range_for(s, k.m, f.out, f.hdr, f.auto_exposure, &kr)) continue;
                     const bool holds = in_range(kr, f.render);
                     const double d = std::fabs(std::log(r / k.scale));
                     if ((holds && !best_holds) || (holds == best_holds && d < best)) {
@@ -194,14 +195,17 @@ public:
                     }
                 }
             }
-            if ((m != last_mode_ || !same_out) && s.set_options(vp, options(m, f.out)) != sl::Result::eOk) return fail("slDLSSSetOptions");
-            if (m != last_mode_ || !same_out)
-                NXLOG_I(kTag, "%s: mode %s, %ux%u -> %ux%u (input range %ux%u .. %ux%u), model preset %s", name(), mode_name(m), f.render.width,
-                        f.render.height, f.out.width, f.out.height, rg.min_w, rg.min_h, rg.max_w, rg.max_h, dlss_preset_in_mode(m).c_str());
+            if ((m != last_mode_ || !same_out || !same_color) && s.set_options(vp, options(m, f.out, f.hdr, f.auto_exposure)) != sl::Result::eOk) return fail("slDLSSSetOptions");
+            if (m != last_mode_ || !same_out || !same_color)
+                NXLOG_I(kTag, "%s: mode %s, %ux%u -> %ux%u (input range %ux%u .. %ux%u), %s depth, hdr %d, auto exposure %d, model preset %s", name(), mode_name(m), f.render.width,
+                        f.render.height, f.out.width, f.out.height, rg.min_w, rg.min_h, rg.max_w, rg.max_h, f.depth_inverted ? "inverted" : "standard",
+                        f.hdr ? 1 : 0, f.auto_exposure ? 1 : 0, dlss_preset_in_mode(m).c_str());
             if (!in_range(rg, f.render) && !same_out)
                 NXLOG_W(kTag, "%s: input %ux%u is outside every mode's range for %ux%u", name(), f.render.width, f.render.height, f.out.width, f.out.height);
             last_mode_ = m;
             last_out_ = f.out;
+            last_hdr_ = f.hdr;
+            last_auto_exp_ = f.auto_exposure;
             range_ = rg;
         }
         sl::Constants c;
@@ -221,7 +225,7 @@ public:
         c.cameraFar = f.far_z;
         c.cameraFOV = f.fov_y;
         c.cameraAspectRatio = f.aspect;
-        c.depthInverted = sl::Boolean::eTrue;
+        c.depthInverted = f.depth_inverted ? sl::Boolean::eTrue : sl::Boolean::eFalse;
         c.cameraMotionIncluded = sl::Boolean::eTrue;
         c.motionVectors3D = sl::Boolean::eFalse;
         c.reset = f.reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
@@ -248,13 +252,13 @@ private:
     static bool in_range(const Range& r, VkExtent2D e) {
         return e.width >= r.min_w && e.height >= r.min_h && e.width <= r.max_w && e.height <= r.max_h && r.max_w;
     }
-    static sl::DLSSOptions options(sl::DLSSMode m, VkExtent2D out) {
+    static sl::DLSSOptions options(sl::DLSSMode m, VkExtent2D out, bool hdr, bool auto_exposure) {
         sl::DLSSOptions o;
         o.mode = m;
         o.outputWidth = out.width;
         o.outputHeight = out.height;
-        o.colorBuffersHDR = sl::Boolean::eTrue;
-        o.useAutoExposure = sl::Boolean::eTrue;
+        o.colorBuffersHDR = hdr ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+        o.useAutoExposure = auto_exposure ? sl::Boolean::eTrue : sl::Boolean::eFalse;
         // J and K go to every mode. L and M are the Ultra Performance / Performance models: on DLAA at 4K they drew rows of black lines
         // across the picture and cost frame time (2026-11-22, RTX 5090), so they apply to those two modes only and the rest keep default.
         const sl::DLSSPreset p = dlss_preset_now();
@@ -262,9 +266,9 @@ private:
         else o.dlaaPreset = o.qualityPreset = o.balancedPreset = o.performancePreset = o.ultraPerformancePreset = o.ultraQualityPreset = p;
         return o;
     }
-    static bool range_for(Sl& s, sl::DLSSMode m, VkExtent2D out, Range* r) {
+    static bool range_for(Sl& s, sl::DLSSMode m, VkExtent2D out, bool hdr, bool auto_exposure, Range* r) {
         sl::DLSSOptimalSettings os;
-        if (!s.optimal || s.optimal(options(m, out), os) != sl::Result::eOk || !os.optimalRenderWidth) return false;
+        if (!s.optimal || s.optimal(options(m, out, hdr, auto_exposure), os) != sl::Result::eOk || !os.optimalRenderWidth) return false;
         r->min_w = os.renderWidthMin ? os.renderWidthMin : os.optimalRenderWidth;
         r->min_h = os.renderHeightMin ? os.renderHeightMin : os.optimalRenderHeight;
         r->max_w = os.renderWidthMax ? os.renderWidthMax : os.optimalRenderWidth;
@@ -290,6 +294,7 @@ private:
     }
     gfx::Device* dev_;
     bool dlaa_ = false, failed_ = false;
+    bool last_hdr_ = true, last_auto_exp_ = true;
     sl::DLSSMode last_mode_ = sl::DLSSMode::eCount;
     uint32_t preset_epoch_ = 0;
     VkExtent2D last_out_ = {};

@@ -33,6 +33,10 @@ struct TemporalFrame {
     float jitter_px[2] = {};         // the projection's sub-pixel offset in pixels (FSR convention: +x right, +y down in the picture)
     float mv_scale[2] = {};          // motion vectors are in UV units: times the render size gives pixels
     bool reset = false;              // no usable history (first frame, camera cut, size change)
+    bool depth_inverted = true;      // true: 1 = near, 0 = far (reversed-Z); false: 0 = near, 1 = far (standard Z)
+    bool hdr = true;                 // true: linear/HDR colour (>1.0 values); false: LDR / non-linear sRGB [0..1]
+    bool auto_exposure = true;       // true: let the upscaler estimate exposure; false: pre-exposed / tone-mapped colour
+    float pre_exposure = 1.0f;
     float frame_ms = 16.7f;
     float near_z = 0.1f, far_z = 1000.0f, fov_y = 1.0f, aspect = 1.0f;
     float sharpness = 0.0f;          // 0..1, FSR's RCAS

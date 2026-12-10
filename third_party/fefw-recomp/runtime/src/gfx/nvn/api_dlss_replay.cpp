@@ -629,6 +629,14 @@ bool run_sdk(Frame& f, Upscaler u, NetGpu& n, const DlssEval& e, const extras::T
     tf.mv_scale[0] = static_cast<float>(in.width);
     tf.mv_scale[1] = static_cast<float>(in.height);
     tf.reset = reset;
+    tf.depth_inverted = (e.net->flags & kDlssFlagDepthInverted) != 0;
+    const bool game_ldr = (e.net->flags & kDlssFlagLdr) != 0;
+    const bool game_auto_exp = (e.net->flags & kDlssFlagAutoExposure) != 0;
+    // XC3 runs tone-mapping before DLSS (kDlssFlagLdr set, RGBA8 output). In SDR, treat colour as non-linear LDR with
+    // auto-exposure off; when hdr_highlights_kept() promotes highlights > 1.0, keep HDR range so highlights are not clipped.
+    tf.hdr = !game_ldr || extras::hdr_highlights_kept();
+    tf.auto_exposure = !game_ldr || game_auto_exp;
+    tf.pre_exposure = e.p.pre_exposure > 0.0f ? e.p.pre_exposure : 1.0f;
     tf.frame_ms = frame_ms;
     tf.sharpness = settings().sharpness;
     static const float kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};

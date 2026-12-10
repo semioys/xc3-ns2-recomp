@@ -112,6 +112,7 @@ FfxApiResource resource(const TemporalImage& t, uint32_t state, uint32_t usage) 
 //   non_linear = 0|1     default 0   FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE (+ the dispatch's sRGB flag)
 // A new context is needed for a change to apply: tools\run\up.cmd -> 1 (taau) then 4 (fsr3).
 struct FsrFlags {
+    bool depth_inverted = true;
     bool hdr = true;
     bool auto_exposure = true;
     bool non_linear = false;
@@ -135,8 +136,12 @@ bool flag_line(const char* line, const char* key, bool* value) {
     return true;
 }
 
-FsrFlags read_fsr_flags() {
+FsrFlags read_fsr_flags(const TemporalFrame& f) {
     FsrFlags fl;
+    fl.depth_inverted = f.depth_inverted;
+    fl.hdr = f.hdr;
+    fl.auto_exposure = f.auto_exposure;
+    fl.non_linear = !f.hdr;
     const std::string path = flag_file_path();
     if (path.empty()) return fl;
     FILE* fp = std::fopen(path.c_str(), "r");
@@ -146,12 +151,22 @@ FsrFlags read_fsr_flags() {
         for (char* c = line; *c; ++c)
             if (*c >= 'A' && *c <= 'Z') *c = static_cast<char>(*c - 'A' + 'a');
         bool v = false;
-        if (flag_line(line, "hdr", &v)) fl.hdr = v;
+        if (flag_line(line, "depth_inverted", &v)) fl.depth_inverted = v;
+        else if (flag_line(line, "hdr", &v)) fl.hdr = v;
         else if (flag_line(line, "auto_exposure", &v)) fl.auto_exposure = v;
         else if (flag_line(line, "non_linear", &v)) fl.non_linear = v;
     }
     std::fclose(fp);
     return fl;
+}
+
+uint32_t build_create_flags(const FsrFlags& fl) {
+    uint32_t flags = 0;
+    if (fl.depth_inverted) flags |= FFX_UPSCALE_ENABLE_DEPTH_INVERTED;
+    if (fl.hdr) flags |= FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE;
+    if (fl.auto_exposure) flags |= FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
+    if (fl.non_linear) flags |= FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE;
+    return flags;
 }
 
 // --- FidelityFX barrier watchdog (HANDOVER 95, amdvlk crash) -------------------------------------
@@ -399,7 +414,9 @@ public:
             reset_contexts();
             follow_size_active_ = follow_size;
         }
-        if (follow_size && !slot_for(f.render, f.out)) {
+        const FsrFlags fl = read_fsr_flags(f);
+        const uint32_t want_flags = build_create_flags(fl);
+        if (follow_size && !slot_for(f.render, f.out, fl, want_flags)) {
             failed_ = true;
             return false;
         }
@@ -411,20 +428,21 @@ public:
             Slot& cs = slots_[cur_slot_];
             if (cs.fresh) { cs.fresh = false; force_reset = true; }
         }
-        if (!follow_size && (!ctx_ || f.render.width > max_render_.width || f.render.height > max_render_.height || f.out.width != max_out_.width ||
-                             f.out.height != max_out_.height)) {
-            if (!make(f.render, f.out)) {
+        if (!follow_size && (!ctx_ || ctx_flags_ != want_flags || f.render.width > max_render_.width || f.render.height > max_render_.height ||
+                             f.out.width != max_out_.width || f.out.height != max_out_.height)) {
+            if (!make(f.render, f.out, fl, want_flags)) {
                 failed_ = true;
                 return false;
             }
             if (version_.rfind("FSR 4", 0) == 0 && !follow_size_active_) {
                 // Provider resolved to FSR 4.x even without an explicit fsr_version = 4*: isolate future resizes immediately.
                 follow_size_active_ = true;
-                slots_.push_back(Slot{ctx_, f.render, f.out, ++slot_tick_});
+                slots_.push_back(Slot{ctx_, f.render, f.out, want_flags, ++slot_tick_, false});
                 ctx_ = nullptr;
                 active_ = &slots_.back().ctx;
             }
         }
+        non_linear_ = (want_flags & FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE) != 0;
         ffxDispatchDescUpscale d = {};
         d.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
         d.commandList = reinterpret_cast<void*>(cb);
@@ -439,7 +457,7 @@ public:
         d.enableSharpening = f.sharpness > 0.0f;
         d.sharpness = f.sharpness;
         d.frameTimeDelta = f.frame_ms;
-        d.preExposure = 1.0f;
+        d.preExposure = f.pre_exposure > 0.0f ? f.pre_exposure : 1.0f;
         d.reset = f.reset || force_reset;
         d.cameraNear = f.near_z;   // FSR orders near / far itself from the inverted-depth flag
         d.cameraFar = f.far_z;
@@ -468,7 +486,7 @@ public:
     }
 
 private:
-    bool make(VkExtent2D render, VkExtent2D out) {
+    bool make(VkExtent2D render, VkExtent2D out, const FsrFlags& fl, uint32_t create_flags) {
         if (ctx_) {
             dev_->wait_idle();
             destroy_(&ctx_, nullptr);
@@ -540,17 +558,13 @@ private:
         ffxCreateContextDescUpscale cd = {};
         cd.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
         cd.header.pNext = override_ready ? &ov.header : (api4 ? &ver.header : &be.header);
-        // HANDOVER 95.9: the flag set is switchable at run time (work\fsr_flags.txt) so the HDR / auto exposure
-        // path can be A/B'd against the plain non-linear one the NS1 recomp's FSR 4.1.2 runs on this same driver.
-        const FsrFlags fl = read_fsr_flags();
+        // HANDOVER 95.9: the flag set comes from the frame (depth_inverted, hdr, auto_exposure) and can be
+        // overridden at run time via work\fsr_flags.txt for A/B testing.
         non_linear_ = fl.non_linear;
-        uint32_t create_flags = FFX_UPSCALE_ENABLE_DEPTH_INVERTED;
-        if (fl.hdr) create_flags |= FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE;
-        if (fl.auto_exposure) create_flags |= FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
-        if (fl.non_linear) create_flags |= FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE;
         cd.flags = create_flags;
-        NXLOG_I(kTag, "create flags: hdr %d, auto exposure %d, non linear %d (0x%x)", fl.hdr ? 1 : 0, fl.auto_exposure ? 1 : 0,
-                fl.non_linear ? 1 : 0, static_cast<unsigned>(create_flags));
+        NXLOG_I(kTag, "create flags: depth_inverted %d, hdr %d, auto exposure %d, non linear %d (0x%x)",
+                fl.depth_inverted ? 1 : 0, fl.hdr ? 1 : 0, fl.auto_exposure ? 1 : 0, fl.non_linear ? 1 : 0,
+                static_cast<unsigned>(create_flags));
         cd.maxRenderSize = {render.width, render.height};
         cd.maxUpscaleSize = {out.width, out.height};
         cd.fpMessage = &on_message;
@@ -574,6 +588,7 @@ private:
         }
         max_render_ = render;
         max_out_ = out;
+        ctx_flags_ = create_flags;
         ffxQueryGetProviderVersion pv = {};
         pv.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
         if (query_(&ctx_, &pv.header) == FFX_API_RETURN_OK && pv.versionName) version_ = std::string("FSR ") + pv.versionName;
@@ -581,13 +596,16 @@ private:
             std::lock_guard<std::mutex> lk(g_ver_mu);
             g_active_version = version_.empty() ? "FSR 3" : version_;
         }
-        NXLOG_I(kTag, "context made: %s, %ux%u -> %ux%u, inverted depth, hdr %d, auto exposure %d", name(), render.width, render.height,
-                out.width, out.height, (cd.flags & FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE) ? 1 : 0,
-                (cd.flags & FFX_UPSCALE_ENABLE_AUTO_EXPOSURE) ? 1 : 0);
+        NXLOG_I(kTag, "context made: %s, %ux%u -> %ux%u, %s depth, hdr %d, auto exposure %d, non linear %d", name(), render.width, render.height,
+                out.width, out.height, (cd.flags & FFX_UPSCALE_ENABLE_DEPTH_INVERTED) ? "inverted" : "standard",
+                (cd.flags & FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE) ? 1 : 0,
+                (cd.flags & FFX_UPSCALE_ENABLE_AUTO_EXPOSURE) ? 1 : 0,
+                (cd.flags & FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE) ? 1 : 0);
         if (active_slot_) {   // the context belongs to its slot from here on; ctx_ must not own (and later destroy) it
             active_slot_->ctx = ctx_;
             active_slot_->render = render;
             active_slot_->out = out;
+            active_slot_->flags = create_flags;
             ctx_ = nullptr;
         }
         return true;
@@ -602,6 +620,7 @@ private:
     struct Slot {
         ffxContext ctx = nullptr;
         VkExtent2D render = {}, out = {};
+        uint32_t flags = 0;
         uint64_t used = 0;
         bool fresh = true;   // no history yet: the first dispatch into a new context must reset
     };
@@ -614,9 +633,10 @@ private:
     // 1920x1080 evaluation the game does before it settles, so no size has to be rebuilt once it has been seen
     static constexpr size_t kSlots = 6;
 
-    Slot* slot_for(VkExtent2D render, VkExtent2D out) {
+    Slot* slot_for(VkExtent2D render, VkExtent2D out, const FsrFlags& fl, uint32_t flags) {
         for (Slot& s : slots_) {
-            if (s.render.width == render.width && s.render.height == render.height && s.out.width == out.width && s.out.height == out.height) {
+            if (s.render.width == render.width && s.render.height == render.height && s.out.width == out.width && s.out.height == out.height &&
+                s.flags == flags) {
                 s.used = ++slot_tick_;
                 active_ = &s.ctx;
                 cur_slot_ = static_cast<size_t>(&s - slots_.data());
@@ -636,7 +656,7 @@ private:
         active_slot_->used = ++slot_tick_;
         active_ = &active_slot_->ctx;
         ctx_ = nullptr;   // make() would otherwise destroy the previous slot's context
-        if (!make(render, out)) {
+        if (!make(render, out, fl, flags)) {
             active_ = nullptr;
             if (!slots_.empty()) slots_.pop_back();
             cur_slot_ = static_cast<size_t>(-1);
@@ -669,6 +689,7 @@ private:
 
     ffxContext ctx_ = nullptr;
     VkExtent2D max_render_ = {}, max_out_ = {};
+    uint32_t ctx_flags_ = 0;
     std::string version_;
     bool non_linear_ = false;   // HANDOVER 95.9: set from work\fsr_flags.txt when the context is made
     bool failed_ = false;

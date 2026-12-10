@@ -540,6 +540,7 @@ VkImageView temporal_evaluate(void* gfx_device, VkCommandBuffer cb, VkImageView 
     const double a32 = std::fabs(cur.p32);
     auto ndc_at = [&](double t) { return (cur.p22 * cur.zsgn * t + cur.p23) / (a32 * t); };
     const bool inverted = ndc_at(1.0) > ndc_at(1000.0);
+    f.depth_inverted = inverted;
     const double z_near_ndc = inverted ? 1.0 : (depth_neg_one ? -1.0 : 0.0), z_far_ndc = inverted ? (depth_neg_one ? -1.0 : 0.0) : 1.0;
     auto dist_at = [&](double z) {
         const double den = z * a32 - cur.p22 * cur.zsgn;
