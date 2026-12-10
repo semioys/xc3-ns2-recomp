@@ -24,7 +24,7 @@ const game::Info& data_info() {
         // The same sdk (so the same NVN2 driver) as Xenoblade DE, whose value of 30 is kept until the boot log says otherwise.
         g.nvn_api_minor = 30;
         g.present_interval_hz = 0;             // set once the boot log shows how the game handles vsync
-        g.frame_gen_hudless_default = false;
+        g.frame_gen_hudless_default = true;
         g.exe_name = "xc3ns2.exe";
         g.setup_exe_name = "xc3ns2_setup.exe";
         g.launcher_ini = "xc3ns2_launcher.ini";
