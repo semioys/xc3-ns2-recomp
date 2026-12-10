@@ -160,6 +160,8 @@ class Runner:
         full_env = os.environ.copy()
         if env:
             full_env.update(env)
+        tail = collections.deque(maxlen=25)
+        total_lines = 0
         with open(self.log_path, "a", encoding="utf-8") as logf:
             logf.write("  $ %s\n" % shown)
             logf.flush()
@@ -175,12 +177,32 @@ class Runner:
                 logf.write(msg + "\n")
                 logf.flush()
                 return 127
-            for line in p.stdout:
-                logf.write("    " + line)
-                logf.flush()
-                if on_line is not None:
-                    on_line(line.rstrip("\r\n"))
-            return p.wait()
+            with p:
+                for line in p.stdout:
+                    logf.write("    " + line)
+                    logf.flush()
+                    stripped = line.rstrip("\r\n")
+                    if stripped:
+                        total_lines += 1
+                        tail.append(stripped)
+                    if on_line is not None:
+                        on_line(stripped)
+                rc = p.wait()
+        if rc != 0:
+            # The launcher writes xc3_setup.py's stdout into <install>/setup.log and tells the user its last
+            # lines say why; child output only went to setup/setup.log, so failing commands (e.g. zig c++ link)
+            # left the launcher's log with no error message (issue #21).
+            omitted = total_lines - len(tail)
+            if omitted > 0:
+                print("    ... (%d earlier line(s) omitted; full output in %s)"
+                      % (omitted, _redact_home(str(self.log_path))), flush=True)
+            for line in tail:
+                print("    " + _redact_home(line), flush=True)
+            if tail:
+                self.log("  command exited %d (full output in %s)" % (rc, self.log_path))
+            else:
+                self.log("  command exited %d with no output (log: %s)" % (rc, self.log_path))
+        return rc
 
 
 def first_file(*candidates):
