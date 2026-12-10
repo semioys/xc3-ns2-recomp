@@ -263,7 +263,8 @@ float output_scale_live();                              // active output-side sc
 uint32_t quality_output_height_live();                  // [upscale] render_quality output height (0 if unset/console)
 // Pure helper shared by attachment_scale() and unit tests to decide the resolution scale of a target texture.
 float compute_attachment_scale(int width, int height, int target, int flags, bool compressed, int block_w, int block_h,
-                               float scene, float out, int out_min, int min_w, bool quality_set, int quality_out_h);
+                               float scene, float out, int out_min, int min_w, bool quality_set, int quality_out_h,
+                               int base_out_h = 1080, int base_scene_w = 1280, int base_scene_h = 720);
 float tex_scale(Texture* t);                            // the image size over the NVN size (1 for most textures)
 VkExtent3D tex_image_extent(Texture* t, uint32_t level = 0);   // the image's own size (tex_extent times tex_scale)
 // The scale a render target should have: its own when it was brought back to 1 for good, else the render scale when it qualifies.
