@@ -976,6 +976,10 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     aci.instance = instance_;
     aci.vulkanApiVersion = VK_API_VERSION_1_3;
     aci.pVulkanFunctions = &vf;
+    // [gfx] vma_block_mb (default 64): the size of the memory blocks VMA gets from the driver for its default pools. VMA's own default
+    // is 256 MiB; on an RX 9070 XT getting one of those took up to 150 ms now and then, and the render thread waited for it even when
+    // another thread asked (issue #17). Blocks of 64 MiB took at most about 12 ms. 0 = VMA's default.
+    if (const int64_t mb = config_get_int("gfx", "vma_block_mb", 64); mb > 0) aci.preferredLargeHeapBlockSize = static_cast<VkDeviceSize>(std::clamp<int64_t>(mb, 16, 1024)) << 20;
     r = vmaCreateAllocator(&aci, &vma_);
     if (r != VK_SUCCESS) return fail("vmaCreateAllocator failed (" + std::to_string(r) + ")");
     register_vma_gauges(vma_, props_.deviceType);
@@ -1249,6 +1253,7 @@ VkResult Device::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, Memo
     ai.usage = VMA_MEMORY_USAGE_AUTO;
     if (use == MemoryUse::Upload) ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
     if (use == MemoryUse::Readback) ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    if (use == MemoryUse::GpuOnlyDedicated) ai.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;   // no block of a shared pool is held while it is made
     VmaAllocationInfo info = {};
     Buffer b;
     VkResult r = vmaCreateBuffer(vma_, &bi, &ai, &b.buffer, &b.allocation, &info);

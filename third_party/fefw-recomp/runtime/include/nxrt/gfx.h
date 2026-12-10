@@ -73,7 +73,7 @@ struct ValidationStats {
     std::string first_error;              // text of the first error since the last reset
 };
 
-enum class MemoryUse { GpuOnly, Upload, Readback };   // host-visible memory is mapped persistently
+enum class MemoryUse { GpuOnly, Upload, Readback, GpuOnlyDedicated };   // host-visible memory is mapped persistently; GpuOnlyDedicated: device-local, its own vkAllocateMemory (no shared VMA block)
 
 struct ImageDesc {
     VkImageType type = VK_IMAGE_TYPE_2D;

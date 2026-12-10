@@ -113,6 +113,16 @@ uint64_t digest_of(const Rec& r) {
     return d;
 }
 
+// A stream-out key runs no fragment stage: the replay leaves the fragment shader out of it (nvn_replay.cpp, g_draw_xfb). Records made
+// before that (the shipped seed, older key files) carry the fragment shader that happened to be bound: dropped here, so each becomes the
+// key the draw now asks for, and the copies that differed only in it are one record.
+void normalise_xfb(Rec& r) {
+    if (!r.rest[offsetof(GraphicsKey, xfb) - kStageBytes]) return;
+    r.h[1] = 0;
+    r.uint_samplers = 0;
+    r.rest[offsetof(GraphicsKey, sdr_tone_map) - kStageBytes] = 0;
+}
+
 // The record of a key; false when it cannot be recorded (tessellation or no shader hash).
 bool rec_of(const GraphicsKey& key, Rec* r) {
     if (key.tess[0] || key.tess[1]) return false;
@@ -171,6 +181,7 @@ void load_file() {
     }
     Rec r;
     while (g_recs.size() < kMaxRecords && f.read(reinterpret_cast<char*>(&r), sizeof r)) {
+        normalise_xfb(r);
         if (!g_digests.insert(digest_of(r)).second) continue;
         for (uint64_t h : r.h)
             if (h) g_by_any.emplace(h, g_recs.size());
