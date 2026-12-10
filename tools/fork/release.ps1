@@ -21,7 +21,7 @@ Set-Location $root
 if (-not $env:XC3_ENV) { $env:XC3_ENV = 'D:\Games\xc3-env.local.ps1' }
 . $env:XC3_ENV
 function Step($t) { Write-Host "`n== $t" -ForegroundColor Cyan }
-function Git { & git @args; if ($LASTEXITCODE -ne 0) { throw "git $args failed" } }
+function Invoke-GitChecked { & git.exe @args; if ($LASTEXITCODE -ne 0) { throw "git $args failed" } }
 
 if (git status --porcelain) { throw 'working tree is not clean' }
 $prev = (git describe --tags --abbrev=0).Trim()
@@ -55,10 +55,10 @@ $rn = Join-Path $root 'docs\RELEASE-NOTES.md'
 $s = Get-Content $rn -Raw
 $s = [regex]::new('(?m)^## ').Replace($s, $section + '## ', 1)
 [IO.File]::WriteAllText($rn, $s)
-Git add -A
-Git commit -q -m "Bump version to $Version and add the $Version release notes"
+Invoke-GitChecked add -A
+Invoke-GitChecked commit -q -m "Bump version to $Version and add the $Version release notes"
 # Tag before building so the runtime's build stamp reads the version.
-Git tag -a $Version -m "$Version (community build)"
+Invoke-GitChecked tag -a $Version -m "$Version (community build)"
 
 # --- 2. build ------------------------------------------------------------------------------------------------------
 Step 'lifter patches'
@@ -139,7 +139,7 @@ press **Finish upgrade**, then **Play**. Saves, settings, the extracted game and
 "@
 $nf = Join-Path $Dist "notes-$Version.md"
 [IO.File]::WriteAllText($nf, $notes)
-Git push -q origin HEAD
-Git push -q origin $Version
+Invoke-GitChecked push -q origin HEAD
+Invoke-GitChecked push -q origin $Version
 & gh release create $Version -R $Repo --title "v$Version (community build)" --notes-file $nf --latest $zip
 if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
