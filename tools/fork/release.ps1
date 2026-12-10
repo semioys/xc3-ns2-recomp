@@ -12,7 +12,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$Version,
     [string]$Dist = 'D:\Games\dist',
-    [string]$Repo = 'semioys/xc3-ns2-recomp',
+    [string]$GitHubRepo = 'semioys/xc3-ns2-recomp',
     [string[]]$Note = @(),    # markdown lines put first in the notes (fixes, reverts: what the merge list does not show)
     [switch]$NoPublish
 )
@@ -118,7 +118,7 @@ Step 'publish'
 $notes = @"
 # $Version (community build)
 
-**Unofficial build** from [$Repo](https://github.com/$Repo): upstream main plus the open pull requests of
+**Unofficial build** from [$GitHubRepo](https://github.com/$GitHubRepo): upstream main plus the open pull requests of
 [MorpheusCode117/xc3-ns2-recomp](https://github.com/MorpheusCode117/xc3-ns2-recomp), merged as submitted and not reviewed by the upstream maintainer. No game data in this package.
 
 ## Download
@@ -142,5 +142,5 @@ $nf = Join-Path $Dist "notes-$Version.md"
 [IO.File]::WriteAllText($nf, $notes)
 Invoke-GitChecked push -q origin HEAD
 Invoke-GitChecked push -q origin $Version
-& gh release create $Version -R $Repo --title "v$Version (community build)" --notes-file $nf --latest $zip
+& gh release create $Version -R $GitHubRepo --title "v$Version (community build)" --notes-file $nf --latest $zip
 if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
