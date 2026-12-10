@@ -67,8 +67,29 @@ foreach ($pf in Get-ChildItem (Join-Path $root 'tools\lifter\patches') -Filter *
         Write-Host "  applied $($pf.Name)"
     }
 }
+# The shader translator is not built reproducibly (its own six DLLs/exe differ on every publish), and the launcher
+# re-translates every shader of the game when their hash changes - as long as a first setup, on every update. So the
+# published translator is kept in a snapshot keyed by the git tree of its sources, and reused while they are unchanged.
+$harnessPub = Join-Path $root 'third_party\fefw-recomp\tools\shaders\build\publish\win-x64'
+$snap = Join-Path $Dist 'spirv_harness-snapshot'
+$snapStamp = Join-Path $snap '.source-tree'
+$tree = (git rev-parse 'HEAD:third_party/fefw-recomp/tools/shaders').Trim()
+$reuse = (Test-Path (Join-Path $snap 'spirv_harness.exe')) -and (Test-Path $snapStamp) -and ((Get-Content $snapStamp -Raw).Trim() -eq $tree)
+function Mirror($from, $to) {
+    $null = robocopy $from $to /MIR /XF .source-tree /NFL /NDL /NJH /NJS /NP
+    if ($LASTEXITCODE -ge 8) { throw "robocopy $from -> $to failed ($LASTEXITCODE)" }
+}
 Step 'runtime DLL, shader harness, embedded Python'
-& (Join-Path $root 'tools\build\build-release.ps1') -SkipExe
+if ($reuse) {
+    Write-Host "  shader translator sources unchanged ($($tree.Substring(0, 12))): reusing the published translator, players keep their shader cache"
+    Mirror $snap $harnessPub
+    & (Join-Path $root 'tools\build\build-release.ps1') -SkipExe -SkipHarness
+} else {
+    Write-Host "  shader translator sources changed or no snapshot: rebuilding it - players will re-translate their shaders once"
+    & (Join-Path $root 'tools\build\build-release.ps1') -SkipExe
+    Mirror $harnessPub $snap
+    [IO.File]::WriteAllText($snapStamp, $tree)
+}
 Step 'launcher'
 Push-Location $l
 & npm ci --no-audit --no-fund | Out-Null; if ($LASTEXITCODE -ne 0) { throw 'npm ci failed' }

@@ -19,6 +19,11 @@ pwsh tools\fork\release.ps1 -Version 0.0.4       # bump, tag, build, package, pu
   package does not ship. Carry the same diff as `tools/lifter/patches/000N-*.patch` with paths rebased to
   `recomp/nxrecomp/` (as 0005 does for upstream PR #18).
 - `release.ps1 -NoPublish` builds the zip without tagging remotely or creating the release.
+- Shader translator: its build is not reproducible (6 of its files differ on every publish), and the launcher
+  re-translates every shader when their hash changes. `release.ps1` therefore keeps the published translator in
+  `D:\Games\dist\spirv_harness-snapshot` (keyed by the git tree of `third_party/fefw-recomp/tools/shaders`) and reuses
+  it while those sources are unchanged, so updating players keep their shader cache. Do not delete that folder: a
+  rebuilt translator makes every player re-translate once. It was seeded with the translator shipped in 0.0.3.
 
 ## One-time machine setup (already done on this PC)
 
