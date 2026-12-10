@@ -1,5 +1,21 @@
 # Release notes
 
+## 0.0.3 (community build, semioys/xc3-ns2-recomp)
+
+Unofficial build: upstream 0.0.2 plus every pull request that was open upstream on 2026-12-10, merged as submitted
+(MorpheusCode117/xc3-ns2-recomp#16, #18, #19, #22, #24, #27, #29, #33-#39, #42; #42 was still a draft).
+
+- **Ultrawide 21:9 and 32:9** on game version 3.0.0 (`[xc3] ultrawide = auto`): Hor+ scene, 16:9 menus, HUD at the screen edges (#16).
+- **Mods:** `adr x30, #8; b helper` is lifted as a call, fixing the Unburger boot crash (#18); the language named in `nxrt.ini` is kept after Set up and outside the launcher (#19).
+- **Cutscene stutter:** stream-out pipeline keys no longer include the fragment shader; large GPU allocations fixed (#22).
+- **Particles:** SPIR-V switch-fallthrough fix for clumped particles, steadier stream-out (#27).
+- **Frame generation:** HUD-less colour on by default for XC3 (#29); Frame Generation selector in F1 > Graphics (#39).
+- **Upscalers:** real depth polarity and HDR/exposure flags passed to FSR and DLSS, fixing shimmering edges (#33); `render_quality` and `lock_render_size` honoured on 3.0.0 (#34).
+- **Controls:** hold ZL+R3 for the nav picker, remappable nav chords (#35); face-button mapping fix and clearer South-confirm behaviour (#42).
+- **AMD / Vulkan:** unaligned vertex stream realignment, RGBX DST_ALPHA blend fix, MRT MaskClear parity (#36).
+- **Shaders and pipelines:** unready pipelines skipped only on recent or main targets (`[nvn] pipe_skip`, #37); missing shaders translated during play (`[nvn] live_translate`, #38).
+- **Setup:** a failing child command's output is echoed to `setup.log` (#24).
+
 ## 0.0.2
 
 - **Red particles and explosion effects are back** (#4, #11). The particle systems stream their state out of a geometry shader;
