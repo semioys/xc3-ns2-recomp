@@ -25,6 +25,12 @@ pwsh tools\fork\release.ps1 -Version 0.0.4       # bump, tag, build, package, pu
   it while those sources are unchanged, so updating players keep their shader cache. Do not delete that folder: a
   rebuilt translator makes every player re-translate once. It was seeded with the translator shipped in 0.0.3.
 
+## PRs reverted in this fork
+
+| PR | why | when to look again |
+|---|---|---|
+| #34 (render_quality / lock_render_size floor on 3.0.0) | froze the 3D scene for 1-3 s in the field and in battle (DLSS DLAA, `native` + `lock_render_size = 1`, RTX 5070); bisected, see commit 6b51ade | `sync_upstream.py` treats the merged-then-reverted PR as up to date; if its author pushes new commits, only those are merged, so check whether they fix the freeze before releasing |
+
 ## One-time machine setup (already done on this PC)
 
 - Toolchain via winget: PowerShell 7, LLVM, CMake, Ninja, Zig, Vulkan SDK 1.4.363.0, .NET SDK 10, Node LTS, Rustup;
