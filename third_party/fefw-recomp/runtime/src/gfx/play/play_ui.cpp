@@ -7,6 +7,7 @@
 #include "play_ui.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cfloat>
 #include <cmath>
 #include <cstddef>
@@ -60,6 +61,56 @@ const ImU32 kColGrey = IM_COL32(105, 120, 136, 255);
 // ---- Language state -----------------------------------------------------------------------------------------------------------------
 bool g_zh = true;
 const char* tr(const char* zh, const char* en) { return g_zh ? zh : en; }
+
+// ---- Controller shortcuts registered by the game layer (set_pad_chord_settings) -------------------------------------------------
+const PadChordSetting* g_chords = nullptr;
+unsigned g_chord_count = 0;
+const PadChordToggle* g_chord_toggle = nullptr;
+
+// The chords offered in the menu, in [gfx] overlay_pad names. The label carries the Switch names and the Xbox ones.
+struct ChordPreset {
+    const char* value;
+    const char* label_zh;
+    const char* label_en;
+};
+constexpr ChordPreset kChordPresets[] = {
+    {"zl+rstick", "ZL + R3  (LT + RS)", "ZL + R3  (LT + RS)"},
+    {"zl+lstick", "ZL + L3  (LT + LS)", "ZL + L3  (LT + LS)"},
+    {"zr+rstick", "ZR + R3  (RT + RS)", "ZR + R3  (RT + RS)"},
+    {"zr+lstick", "ZR + L3  (RT + LS)", "ZR + L3  (RT + LS)"},
+    {"l+rstick", "L + R3  (LB + RS)", "L + R3  (LB + RS)"},
+    {"r+lstick", "R + L3  (RB + LS)", "R + L3  (RB + LS)"},
+    {"lstick+rstick", "L3 + R3  (LS + RS)", "L3 + R3  (LS + RS)"},
+    {"minus+rstick", "- + R3  (View + RS)", "- + R3  (View + RS)"},
+    {"minus+lstick", "- + L3  (View + LS)", "- + L3  (View + LS)"},
+    {"minus+up", "- + 十字键上  (View + Up)", "- + D-pad Up  (View + Up)"},
+    {"minus+down", "- + 十字键下  (View + Down)", "- + D-pad Down  (View + Down)"},
+    {"none", "关闭", "Off"},
+};
+constexpr int kChordPresetCount = static_cast<int>(sizeof kChordPresets / sizeof kChordPresets[0]);
+
+// "ZL + RStick" and "rstick+zl" are the same chord: lower case, no spaces, terms sorted. "" and "off" are "none".
+std::string chord_norm(std::string v) {
+    std::string t;
+    for (char c : v)
+        if (c != ' ' && c != '\t') t += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (t.empty() || t == "off" || t == "none" || t == "false" || t == "0") return "none";
+    std::vector<std::string> parts;
+    size_t from = 0;
+    while (from <= t.size()) {
+        size_t plus = t.find('+', from);
+        if (plus == std::string::npos) plus = t.size();
+        std::string part = t.substr(from, plus - from);
+        if (part == "r3") part = "rstick";
+        if (part == "l3") part = "lstick";
+        if (!part.empty()) parts.push_back(part);
+        from = plus + 1;
+    }
+    std::sort(parts.begin(), parts.end());
+    std::string out;
+    for (const std::string& part : parts) out += (out.empty() ? "" : "+") + part;
+    return out.empty() ? "none" : out;
+}
 
 // ---- Static option tables -----------------------------------------------------------------------------------------------------------
 constexpr int kWindowModeCount = 3;
@@ -1825,6 +1876,65 @@ void tab_overlay(UiHost& host, const LiveStatus& live, Page& p, float bottom_h) 
         }
     }
 
+    if (g_chords && g_chord_count) {
+        card_group("手柄快捷键 (实时生效)", "Controller Shortcuts (Live)");
+        for (unsigned i = 0; i < g_chord_count; ++i) {
+            const PadChordSetting& c = g_chords[i];
+            if (!c.id || !c.section || !c.key) continue;
+            const std::string cur = chord_norm(config_get_str(c.section, c.key, c.default_chord ? c.default_chord : "none"));
+            // the presets, plus the file's own chord when it is none of them (written by hand in nxrt.ini)
+            std::vector<const char*> zh, en;
+            int idx = -1;
+            for (int k = 0; k < kChordPresetCount; ++k) {
+                zh.push_back(kChordPresets[k].label_zh);
+                en.push_back(kChordPresets[k].label_en);
+                if (chord_norm(kChordPresets[k].value) == cur) idx = k;
+            }
+            static std::string custom_label[8];
+            const unsigned slot = i % 8;
+            if (idx < 0) {
+                custom_label[slot] = std::string(tr("自定义: ", "Custom: ")) + cur;
+                zh.push_back(custom_label[slot].c_str());
+                en.push_back(custom_label[slot].c_str());
+                idx = kChordPresetCount;
+            }
+            const char* lzh = c.label_zh ? c.label_zh : c.key;
+            const char* len = c.label_en ? c.label_en : lzh;
+            const int count = static_cast<int>(zh.size());
+            if (card_choice(c.id, lzh, len, cstr(c.desc_zh), c.desc_en ? c.desc_en : cstr(c.desc_zh), &idx, zh.data(), en.data(), count,
+                            false, true)) {
+                if (idx >= kChordPresetCount) idx = 0;   // stepping onto the custom entry wraps to the first preset
+                const std::string val = kChordPresets[idx].value;
+                std::string err;
+                if (!config_write(c.section, c.key, val, &err)) {
+                    set_notice(p, std::string(tr("无法写入 ", "Could not save ")) + c.key + ": " + err, true);
+                } else {
+                    const char* clash = nullptr;
+                    for (unsigned j = 0; j < g_chord_count && val != "none"; ++j) {
+                        const PadChordSetting& o = g_chords[j];
+                        if (j == i || !o.section || !o.key) continue;
+                        if (chord_norm(config_get_str(o.section, o.key, o.default_chord ? o.default_chord : "none")) == chord_norm(val))
+                            clash = tr(o.label_zh ? o.label_zh : o.key, o.label_en ? o.label_en : o.key);
+                    }
+                    if (clash) set_notice(p, std::string(tr("该组合已被占用: ", "Also used by: ")) + clash, true);
+                    else set_notice(p, std::string(tr(lzh, len)) + ": " + tr(kChordPresets[idx].label_zh, kChordPresets[idx].label_en), false);
+                }
+            }
+        }
+        if (const PadChordToggle* t = g_chord_toggle; t && t->id && t->section && t->key) {
+            bool val = config_get_bool(t->section, t->key, t->default_val);
+            const char* lzh = t->label_zh ? t->label_zh : t->key;
+            const char* len = t->label_en ? t->label_en : lzh;
+            if (card_toggle(t->id, lzh, len, cstr(t->desc_zh), t->desc_en ? t->desc_en : cstr(t->desc_zh), &val, false, true)) {
+                std::string err;
+                if (!config_write(t->section, t->key, val ? "true" : "false", &err))
+                    set_notice(p, std::string(tr("无法写入 ", "Could not save ")) + t->key + ": " + err, true);
+                else
+                    set_notice(p, std::string(tr(lzh, len)) + (val ? tr(" 已开启", " on") : tr(" 已关闭", " off")), false);
+            }
+        }
+    }
+
     card_group("常用快捷键速查", "Hotkeys Reference");
     card_button("hk_f1", "打开 / 关闭系统设置菜单", "Toggle settings menu",
                 "随时唤出或隐藏本设置菜单；菜单打开期间自动屏蔽游戏内按键输入，防止误操作。手柄按 - + + 也可呼出。",
@@ -1908,6 +2018,12 @@ void draw_category_tabs(Page& p) {
 }
 
 }  // namespace
+
+void set_pad_chord_settings(const PadChordSetting* chords, unsigned count, const PadChordToggle* toggle) {
+    g_chords = chords;
+    g_chord_count = chords ? count : 0;
+    g_chord_toggle = toggle;
+}
 
 void draw_settings_page(UiHost& host) {
     static Page page;

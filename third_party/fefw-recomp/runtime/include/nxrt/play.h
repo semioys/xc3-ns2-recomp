@@ -62,6 +62,33 @@ uint64_t create_hud_texture_bc3(uint32_t w, uint32_t h, const void* bc3_linear, 
 uint64_t create_hud_texture_bc7(uint32_t w, uint32_t h, const void* bc7_linear, size_t bytes);  // upload BC7 texture (menu face atlas)
 void set_picker(gfx::PickerCallbacks cb);                                // optional searchable destination picker window (e.g. F4)
 void toggle_picker();                                                    // toggle destination picker window
+
+// Controller shortcuts a game layer handles itself (xc3: the 3D navigation chords), shown as remappable rows in F1 > Overlay.
+// A chord is stored as text in nxrt.ini: Switch buttons joined by '+' with the [gfx] overlay_pad names ("zl+rstick"), "none" = off.
+// The menu only writes the key; the game re-reads it (config_get_str) to pick up a change live.
+struct PadChordSetting {
+    const char* id = nullptr;             // unique ImGui id ("nav_pad_picker")
+    const char* section = nullptr;        // nxrt.ini section ("xc3")
+    const char* key = nullptr;            // nxrt.ini key ("nav_pad_picker")
+    const char* default_chord = nullptr;  // "zl+rstick"
+    const char* label_zh = nullptr;
+    const char* label_en = nullptr;
+    const char* desc_zh = nullptr;
+    const char* desc_en = nullptr;
+};
+// One optional on/off row shown with them (xc3: "hold the chord to trigger").
+struct PadChordToggle {
+    const char* id = nullptr;
+    const char* section = nullptr;
+    const char* key = nullptr;
+    bool default_val = false;
+    const char* label_zh = nullptr;
+    const char* label_en = nullptr;
+    const char* desc_zh = nullptr;
+    const char* desc_en = nullptr;
+};
+// The arrays must outlive play mode (static tables). Call once, before or after start().
+void set_pad_chord_settings(const PadChordSetting* chords, unsigned count, const PadChordToggle* toggle = nullptr);
 bool overlay_blocks_game();                 // true while the F1 overlay (or on-screen keyboard) wants keyboard/mouse/pad input
 
 // The binding engine's contribution at `now_ns`: Switch buttons plus stick deflection in -1..1. Play mode installs its

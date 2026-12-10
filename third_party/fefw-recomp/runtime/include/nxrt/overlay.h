@@ -81,7 +81,7 @@ struct PickerItem {
 };
 
 struct PickerStrings {
-    std::string title = "3D Navigation Target  [F4 / ZL+R3]";
+    std::string title = "3D Navigation Target  [F4]";
     std::string active_pin_prefix = "Custom Pin:";
     std::string clear_pin_btn = "[X] Resume Quest Tracking";
     std::string search_hint = "Search landmarks, NPCs, chests...";
@@ -95,7 +95,7 @@ struct PickerStrings {
     std::string status_opened = "Opened";
     std::string status_unknown = "Unknown";
     std::string empty_list = "No matching targets on this map";
-    std::string footer_hint = "[A/Enter] Go   [L/R] Tab   [X] Clear Pin   [B/Esc/ZL+R3] Close";
+    std::string footer_hint = "[A/Enter] Go   [L/R] Tab   [X] Clear Pin   [B/Esc] Close";
 };
 
 struct PickerCallbacks {
