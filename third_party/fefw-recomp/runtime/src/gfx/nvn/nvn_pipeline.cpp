@@ -357,6 +357,14 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
     static const bool init_outputs = config_get_bool("nvn", "init_outputs", true);
     std::vector<uint32_t> initialised;
     if (init_outputs && spirv_init_outputs(*code, initialised)) code = &initialised;
+    static const bool fix_switch_ft = config_get_bool("nvn", "fix_switch_fallthrough", true);
+    std::vector<uint32_t> with_switch_fix;
+    if (fix_switch_ft && spirv_fix_switch_fallthrough(*code, with_switch_fix)) {
+        code = &with_switch_fix;
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 20)
+            NXLOG_I(kTag, "switch_fallthrough: patched %s", what ? what : "?");
+    }
     // [nvn] spirv_salt (measurement only): an OpSourceExtension with the salt in every module gives the driver a new shader hash, so a run
     // compiles every shader from scratch without touching the driver's own cache on disk.
     static const std::string salt = config_get_str("nvn", "spirv_salt", "");

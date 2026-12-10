@@ -674,3 +674,88 @@ NXTEST(uint_samplers_rewrites_opimage_fetch_pattern) {
     }
 }
 
+NXTEST(switch_fallthrough_patches_case0_overwrite_and_validates) {
+    // Synthetic shader matching the Maxwell-to-SPIR-V structurizer bug in XC3 particle simulator VSes:
+    //   if (!flag) { pred = (sel != 0); if (!pred) { x = 1.0; } if (!pred) { y = 2.0; } }
+    //   // merge (default): unconditionally wipes flag = false; x = 0.0; y = 0.0;
+    const uint32_t magic = 0x07230203u, ver = 0x00010000u, gen = 0u;
+    std::vector<uint32_t> in;
+    auto push = [&](std::initializer_list<uint32_t> ws) { in.insert(in.end(), ws.begin(), ws.end()); };
+    // IDs: 1=main, 2=void, 3=fn(), 4=bool, 5=int32, 6=f32, 7=ptr_fn_bool, 8=ptr_fn_int, 9=ptr_fn_f32
+    // 10=false, 11=int_0, 12=f0, 13=f1, 14=f2
+    // 20=flag, 21=pred, 22=sel, 23=out_x, 24=out_y
+    // Labels: 30=entry, 31=outer, 32=case0, 33=t1, 34=m1, 35=t2, 36=m2, 37=def, 38=after
+    push({magic, ver, gen, 60u, 0u});
+    push({(2u << 16) | 17u, 1u});                       // OpCapability Shader
+    push({(3u << 16) | 14u, 0u, 1u});                   // OpMemoryModel Logical GLSL450
+    push({(5u << 16) | 15u, 0u, 1u, 0x6e69616du, 0u});  // OpEntryPoint Vertex %1 "main"
+    push({(2u << 16) | 19u, 2u});                       // %2 = OpTypeVoid
+    push({(3u << 16) | 33u, 3u, 2u});                   // %3 = OpTypeFunction %2
+    push({(2u << 16) | 20u, 4u});                       // %4 = OpTypeBool
+    push({(4u << 16) | 21u, 5u, 32u, 1u});              // %5 = OpTypeInt 32 1
+    push({(3u << 16) | 22u, 6u, 32u});                  // %6 = OpTypeFloat 32
+    push({(4u << 16) | 32u, 7u, 7u, 4u});               // %7 = OpTypePointer Function %4
+    push({(4u << 16) | 32u, 8u, 7u, 5u});               // %8 = OpTypePointer Function %5
+    push({(4u << 16) | 32u, 9u, 7u, 6u});               // %9 = OpTypePointer Function %6
+    push({(3u << 16) | 42u, 4u, 10u});                  // %10 = OpConstantFalse %4
+    push({(4u << 16) | 43u, 5u, 11u, 0u});              // %11 = OpConstant %5 0
+    push({(4u << 16) | 43u, 6u, 12u, 0x00000000u});     // %12 = OpConstant %6 0.0
+    push({(4u << 16) | 43u, 6u, 13u, 0x3f800000u});     // %13 = OpConstant %6 1.0
+    push({(4u << 16) | 43u, 6u, 14u, 0x40000000u});     // %14 = OpConstant %6 2.0
+    push({(5u << 16) | 54u, 2u, 1u, 0u, 3u});           // %1 = OpFunction %2 None %3
+    push({(2u << 16) | 248u, 30u});                     // %30 = OpLabel
+    push({(4u << 16) | 59u, 7u, 20u, 7u});              // %20 = OpVariable Function (flag)
+    push({(4u << 16) | 59u, 7u, 21u, 7u});              // %21 = OpVariable Function (pred)
+    push({(4u << 16) | 59u, 8u, 22u, 7u});              // %22 = OpVariable Function (sel)
+    push({(4u << 16) | 59u, 9u, 23u, 7u});              // %23 = OpVariable Function (out_x)
+    push({(4u << 16) | 59u, 9u, 24u, 7u});              // %24 = OpVariable Function (out_y)
+    push({(3u << 16) | 62u, 20u, 10u});                 // OpStore %flag %false
+    push({(3u << 16) | 62u, 22u, 11u});                 // OpStore %sel 0
+    push({(2u << 16) | 249u, 31u});                     // OpBranch %31
+    push({(2u << 16) | 248u, 31u});                     // %31 = OpLabel (outer)
+    push({(4u << 16) | 61u, 4u, 40u, 20u});             // %40 = OpLoad %bool %flag
+    push({(4u << 16) | 168u, 4u, 41u, 40u});            // %41 = OpLogicalNot %bool %40
+    push({(3u << 16) | 247u, 37u, 0u});                 // OpSelectionMerge %37 None
+    push({(4u << 16) | 250u, 41u, 32u, 37u});           // OpBranchConditional %41 %32 %37
+    push({(2u << 16) | 248u, 32u});                     // %32 = OpLabel (case0)
+    push({(4u << 16) | 61u, 5u, 42u, 22u});             // %42 = OpLoad %int %sel
+    push({(5u << 16) | 171u, 4u, 43u, 42u, 11u});       // %43 = OpINotEqual %bool %42 %0
+    push({(3u << 16) | 62u, 21u, 43u});                 // OpStore %pred %43
+    push({(4u << 16) | 61u, 4u, 44u, 21u});             // %44 = OpLoad %bool %pred
+    push({(4u << 16) | 168u, 4u, 45u, 44u});            // %45 = OpLogicalNot %bool %44
+    push({(3u << 16) | 247u, 34u, 0u});                 // OpSelectionMerge %34 None
+    push({(4u << 16) | 250u, 45u, 33u, 34u});           // OpBranchConditional %45 %33 %34
+    push({(2u << 16) | 248u, 33u});                     // %33 = OpLabel
+    push({(3u << 16) | 62u, 23u, 13u});                 // OpStore %out_x 1.0
+    push({(2u << 16) | 249u, 34u});                     // OpBranch %34
+    push({(2u << 16) | 248u, 34u});                     // %34 = OpLabel
+    push({(4u << 16) | 61u, 4u, 46u, 21u});             // %46 = OpLoad %bool %pred
+    push({(4u << 16) | 168u, 4u, 47u, 46u});            // %47 = OpLogicalNot %bool %46
+    push({(3u << 16) | 247u, 36u, 0u});                 // OpSelectionMerge %36 None
+    push({(4u << 16) | 250u, 47u, 35u, 36u});           // OpBranchConditional %47 %35 %36
+    push({(2u << 16) | 248u, 35u});                     // %35 = OpLabel
+    push({(3u << 16) | 62u, 24u, 14u});                 // OpStore %out_y 2.0
+    push({(2u << 16) | 249u, 36u});                     // OpBranch %36
+    push({(2u << 16) | 248u, 36u});                     // %36 = OpLabel (last block before merge)
+    push({(2u << 16) | 249u, 37u});                     // OpBranch %37 (buggy fallthrough!)
+    push({(2u << 16) | 248u, 37u});                     // %37 = OpLabel (default)
+    push({(3u << 16) | 62u, 20u, 10u});                 // OpStore %flag %false
+    push({(3u << 16) | 62u, 23u, 12u});                 // OpStore %out_x 0.0
+    push({(3u << 16) | 62u, 24u, 12u});                 // OpStore %out_y 0.0
+    push({(2u << 16) | 249u, 38u});                     // OpBranch %38
+    push({(2u << 16) | 248u, 38u});                     // %38 = OpLabel
+    push({(1u << 16) | 253u});                          // OpReturn
+    push({(1u << 16) | 56u});                           // OpFunctionEnd
+
+    std::vector<uint32_t> out;
+    REQUIRE(gpu::spirv_fix_switch_fallthrough(in, out));
+    // Re-running on the already-patched module must be a no-op (idempotent).
+    std::vector<uint32_t> again;
+    CHECK(!gpu::spirv_fix_switch_fallthrough(out, again));
+    std::error_code ec;
+    if (fs::exists(kSpirvVal, ec)) {
+        std::string log;
+        CHECK_MSG(run_spirv_val(out, "switch_fallthrough_test", log) == 0, log);
+    }
+}
+
