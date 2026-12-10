@@ -8,6 +8,7 @@
 # Run tools\fork\sync_upstream.py first. Needs the toolchain from $env:XC3_ENV (default D:\Games\xc3-env.local.ps1)
 # and third_party\nxrecomp in place (see docs\BUILD.md; the pinned tarball is gone upstream, it was rebuilt from the
 # 0.0.2 package's bundled lifter).
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [Parameter(Mandatory = $true)][string]$Version,
     [string]$Dist = 'D:\Games\dist',
