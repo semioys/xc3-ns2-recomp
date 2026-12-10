@@ -36,8 +36,21 @@ def union_resolve(path):
     git("add", path)
 
 
+LIFTER_COPY = "third_party/fefw-recomp/recomp/nxrecomp/"
+
+
+def lifter_warning():
+    # The package bundles third_party/nxrecomp, which only receives fixes via tools/lifter/patches. A PR that edits
+    # the in-repo copy under fefw-recomp does not reach players unless it is also carried as a patch (see 0005).
+    touched = [f for f in git("diff", "--name-only", "HEAD^1", "HEAD").stdout.split() if f.startswith(LIFTER_COPY)]
+    if touched:
+        print("    ! touches the in-repo lifter copy (" + ", ".join(touched) + "): add it to tools/lifter/patches"
+              " with paths rebased to recomp/nxrecomp/, or the package will not include it")
+
+
 def merge(ref, msg):
     if git("merge", "--no-ff", "--no-edit", "-m", msg, ref, check=False).returncode == 0:
+        lifter_warning()
         return "merged"
     files = git("diff", "--name-only", "--diff-filter=U").stdout.split()
     if files and all(f.endswith(".md") for f in files):
