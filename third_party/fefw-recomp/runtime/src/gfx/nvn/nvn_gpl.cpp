@@ -393,6 +393,10 @@ VkPipeline get_part(const std::string& key, bool render, const std::function<VkP
             if (render) {
                 ++g_stats.parts_waited;
                 g_stats.wait_ms += ms_since(t0);
+                if (key[0] == 'P' || key[0] == 'F') {
+                    ++g_stats.shader_parts_at_draw;
+                    g_stats.shader_part_ms += ms_since(t0);
+                }
             }
             return e.state == 2 ? e.pipe : VK_NULL_HANDLE;
         }
@@ -438,6 +442,10 @@ VkPipeline get_part(const std::string& key, bool render, const std::function<VkP
     if (render) {
         ++g_stats.parts_at_draw;
         g_stats.draw_part_ms += ms;
+        if (key[0] == 'P' || key[0] == 'F') {
+            ++g_stats.shader_parts_at_draw;
+            g_stats.shader_part_ms += ms;
+        }
     } else {
         ++g_stats.parts_ahead;
         g_stats.worker_ms += ms;
@@ -769,7 +777,26 @@ void queue_exact_locked(const std::string& key, std::function<VkPipeline()> buil
 }
 }  // namespace
 
-VkPipeline gpl_link(const GraphicsKey& key, const ProgLayout& layout, std::shared_ptr<PipeUpgrade>* up, bool* pending) {
+bool gpl_defer_possible() {
+    static const bool async = config_get_bool("nvn", "gpl_async", true);
+    return async && g_on.load(std::memory_order_acquire) && frames_flowing();
+}
+
+std::shared_ptr<PipeUpgrade> gpl_queue_whole(const GraphicsKey& key, const ProgLayout& layout) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (g_stop || g_workers.empty()) return nullptr;
+    auto up = std::make_shared<PipeUpgrade>();
+    const ProgLayout* pl = &layout;               // layouts live as long as the back end
+    g_exact_q.push_back([key, pl, up] {
+        up->pipe = build_graphics_pipeline(key, *pl);
+        up->state.store(1, std::memory_order_release);
+    });
+    publish_backlog_locked();
+    g_cv.notify_all();
+    return up;
+}
+
+VkPipeline gpl_link(const GraphicsKey& key, const ProgLayout& layout, std::shared_ptr<PipeUpgrade>* up, bool* pending, DeferPolicy may_defer) {
     if (pending) *pending = false;
     if (!gpl_active()) return VK_NULL_HANDLE;
     // stream-out and tessellated draws, and anything without both a vertex and a fragment shader, are built whole
@@ -784,7 +811,13 @@ VkPipeline gpl_link(const GraphicsKey& key, const ProgLayout& layout, std::share
     if (const std::vector<SpvIntSlot> ints = key_int_slots(key); !ints.empty()) g_pred_signed.store(ints[0].is_signed, std::memory_order_relaxed);
     StageModules sm;
     static const bool async = config_get_bool("nvn", "gpl_async", true);
-    if (async && pending && frames_flowing()) {
+    // [nvn] pipe_skip: the draw may be skipped only when its targets are drawn again next frame (may_defer, asked of the replay). A draw into
+    // a one-shot target (a bake, a render to texture done once) builds what is missing here instead, as while loading: skipped, it would
+    // leave that target without it for good.
+    const bool flowing = async && pending && frames_flowing();
+    const bool defer = flowing && (!may_defer || may_defer());
+    bool blocked = false;                        // would have been deferred: counted when its shader parts were not ready
+    if (defer) {
         const uint64_t kh = key.hash();
         std::lock_guard<std::mutex> lk(g_mu);
         if (!g_stop) {
@@ -859,6 +892,16 @@ VkPipeline gpl_link(const GraphicsKey& key, const ProgLayout& layout, std::share
         }
     } else {
         if (!resolve_stage_modules(key, &sm)) return VK_NULL_HANDLE;
+        if (flowing) {
+            const std::string pk = pre_key(sm, layout, r), fk = fs_key(sm, layout);
+            std::lock_guard<std::mutex> lk(g_mu);
+            blocked = !(part_done_locked(pk) && part_done_locked(fk));
+            if (auto it = g_resolved_sm.find(key.hash()); it != g_resolved_sm.end()) {   // an earlier skipped draw's modules: not needed now
+                auto& vec = it->second;
+                vec.erase(std::remove_if(vec.begin(), vec.end(), [&](const ResolvedSm& e) { return e.key == key; }), vec.end());
+                if (vec.empty()) g_resolved_sm.erase(it);
+            }
+        }
     }
     t_link_key = &key;
     VkPipeline parts[4];
@@ -888,6 +931,10 @@ VkPipeline gpl_link(const GraphicsKey& key, const ProgLayout& layout, std::share
     }
     const double ms = ms_since(t0);
     std::lock_guard<std::mutex> lk(g_mu);
+    if (blocked) {
+        ++g_stats.draws_blocked;
+        g_stats.blocked_ms += ms;
+    }
     if (!ok) {
         ++g_stats.link_failed;
         if (++g_fail_streak >= 16 && g_stats.linked == 0) {          // never worked on this driver: stop trying
@@ -1019,7 +1066,11 @@ void gpl_progress_log() {
         std::lock_guard<std::mutex> lk(g_mu);
         if (!g_inited || !g_enabled) return;
         s = g_stats;
-        const uint64_t sig = s.linked * 3 + s.parts_ahead * 5 + s.parts_at_draw * 7 + s.parts_waited * 11 + s.link_failed * 13 + s.upgrades_done * 17 + s.upgrades_taken * 19;
+        double wms = 0, cms = 0;
+        uint64_t cn = 0;
+        render_thread_builds(&wms, &cn, &cms);
+        const uint64_t sig = cn * 37 + s.linked * 3 + s.parts_ahead * 5 + s.parts_at_draw * 7 + s.parts_waited * 11 + s.link_failed * 13 + s.upgrades_done * 17 + s.upgrades_taken * 19 +
+                             s.draws_deferred * 23 + s.draws_blocked * 29 + pipelines_built_at_draw() * 31;
         if (sig == g_logged_sig) return;
         g_logged_sig = sig;
     }
@@ -1036,6 +1087,19 @@ void gpl_progress_log() {
             static_cast<unsigned long long>(s.jobs_run), static_cast<unsigned long long>(s.jobs_no_layout), static_cast<unsigned long long>(s.jobs_no_modules),
             static_cast<unsigned long long>(s.draws_deferred), static_cast<unsigned long long>(s.parts_async), static_cast<unsigned long long>(s.prog_single),
             static_cast<unsigned long long>(s.prebuild_jobs), static_cast<unsigned long long>(s.prebuild_run));
+    // [nvn] pipe_skip: what the render thread did about pipelines that were not ready (the "sync" numbers are compiles on the render thread)
+    double whole_ms = 0, compute_ms = 0;
+    uint64_t compute = 0;
+    render_thread_builds(&whole_ms, &compute, &compute_ms);
+    uint64_t wd = 0, wq = 0, wb = 0;
+    whole_defer_stats(&wd, &wq, &wb);
+    NXLOG_I(kTag, "draw skip: %llu draws skipped while their parts compiled, %llu one-shot draws built at the draw instead (%.1f ms); whole pipelines: %llu draws "
+                  "skipped while %llu were built in the background, %llu one-shot draws built or waited; render thread compiled or "
+                  "waited for %llu shader parts (%.1f ms), built %llu whole pipelines (%.1f ms) and %llu compute pipelines (%.1f ms)",
+            static_cast<unsigned long long>(s.draws_deferred), static_cast<unsigned long long>(s.draws_blocked), s.blocked_ms,
+            static_cast<unsigned long long>(wd), static_cast<unsigned long long>(wq), static_cast<unsigned long long>(wb),
+            static_cast<unsigned long long>(s.shader_parts_at_draw), s.shader_part_ms, static_cast<unsigned long long>(pipelines_built_at_draw()), whole_ms,
+            static_cast<unsigned long long>(compute), compute_ms);
 }
 
 void program_bound(const ShaderInfo* const stages[6]) { gpl_program_bound(stages); }

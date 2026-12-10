@@ -118,7 +118,11 @@ struct GraphicsKey {
 };
 
 // The pipeline for a key, created on first use (logged; counters). Null on failure (the draw is skipped).
-VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout);
+// may_defer ([nvn] pipe_skip): asked only when the pipeline is not ready (its shader parts are still compiling in the background) and
+// frames are flowing. true: the lookup returns null and the draw is skipped until the parts are in (the render thread does not wait).
+// false: the render thread builds what is missing now, as while loading. Null: always true (the draw's targets are not known here).
+using DeferPolicy = bool (*)();
+VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, DeferPolicy may_defer = nullptr);
 // The creation itself: no lookup, no bookkeeping; safe to call from any thread (the prewarm workers). Null on failure.
 VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout);
 
@@ -179,6 +183,10 @@ void pipeline_hot_shader_changed(const ShaderInfo* s);
 // parts built for the stand-in shaders of the key file are found again by the game's own. Any thread.
 uint64_t module_content_id(VkShaderModule m);
 uint64_t pipelines_built_at_draw();          // whole pipelines the render thread built itself at a draw (session)
+// Session totals of the render thread's own builds: time of those whole pipelines, compute pipelines built at a dispatch and their time.
+void render_thread_builds(double* whole_ms, uint64_t* compute, double* compute_ms);
+// [nvn] pipe_skip, keys built whole: draws skipped while their whole pipeline was built in the background, builds queued, one-shot draws that built or waited.
+void whole_defer_stats(uint64_t* deferred, uint64_t* queued, uint64_t* blocked);
 // Bytes of one captured vertex of the stage's (vertex or geometry) transform feedback variant (0: none could be made).
 uint32_t xfb_stride(const ShaderInfo* stage, uint32_t gs_topo = 0xffu);
 
@@ -218,11 +226,16 @@ struct PipeUpgrade {
     VkPipeline pipe = VK_NULL_HANDLE;
 };
 // null: not possible for this key, build it whole. *up (when given) gets the upgrade the linked pipeline will be replaced by (null: none queued).
-VkPipeline gpl_link(const GraphicsKey& key, const ProgLayout& layout, std::shared_ptr<PipeUpgrade>* up = nullptr, bool* pending = nullptr);
+VkPipeline gpl_link(const GraphicsKey& key, const ProgLayout& layout, std::shared_ptr<PipeUpgrade>* up = nullptr, bool* pending = nullptr,
+                    DeferPolicy may_defer = nullptr);
 // [nvn] gpl_async: a draw whose shader parts are not compiled yet gets no pipeline while frames are flowing (*pending = true: skip it and ask
 // again later); the parts compile on the background threads ahead of everything else. While the game loads (no present for 100 ms) the draw
 // builds them itself as before, so one-time renders of a loading screen are never lost.
 void gpl_note_presents(uint64_t presents);   // the replay, once per submission: when presents were last seen moving
+// [nvn] pipe_skip: true when a draw may be deferred now (gpl_async on, pipeline libraries on, frames flowing). gpl_queue_whole builds the whole
+// pipeline of a key the parts cannot serve on the background threads, first in line; state turns 1 when pipe is set (null: failed). Null: not queued.
+bool gpl_defer_possible();
+std::shared_ptr<PipeUpgrade> gpl_queue_whole(const GraphicsKey& key, const ProgLayout& layout);
 bool gpl_ab_whole();                                                 // measurement only ([nvn] gpl_ab): true in the windows that run the optimised pipelines
 void gpl_take_upgrade(VkPipeline& current, VkPipeline& alt, std::shared_ptr<PipeUpgrade>& up);   // render thread: swaps in the finished optimised pipeline (the old one is destroyed once the GPU is done with it)
 void gpl_program(const ShaderInfo* const stages[6], bool covered);   // a program got its shaders: queue its shader parts (covered: the key file has pipelines for it, skip)
@@ -242,6 +255,10 @@ struct GplStats {
     uint64_t jobs_pending = 0;                       // shader-part jobs queued or running at this moment (0 once every job queued so far has finished)
     uint64_t prog_set = 0, prog_covered = 0, prog_new = 0, prog_bound = 0, prog_bound_new = 0, jobs_run = 0, jobs_no_layout = 0, jobs_no_modules = 0;
     uint64_t draws_deferred = 0, parts_async = 0;    // [nvn] gpl_async: draws skipped while their parts compiled, parts compiled for them
+    uint64_t draws_blocked = 0;                      // [nvn] pipe_skip: draws that would have been skipped but whose targets are one-shot: built at the draw
+    double blocked_ms = 0;                           // ... the render thread's time for those
+    uint64_t shader_parts_at_draw = 0;               // pre-raster and fragment parts the render thread compiled or waited for (not the cheap input/output parts)
+    double shader_part_ms = 0;
     uint64_t prog_single = 0;                        // programs with only one of vertex and fragment shader (Pokopia sets them apart): nothing to queue per program
     uint64_t prebuild_jobs = 0, prebuild_run = 0;    // key-file keys whose parts were queued, run
     double link_ms = 0, draw_part_ms = 0, wait_ms = 0, worker_ms = 0;

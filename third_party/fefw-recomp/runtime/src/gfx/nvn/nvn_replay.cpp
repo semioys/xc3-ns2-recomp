@@ -148,6 +148,7 @@ struct Pass {
 };
 
 Pass P;
+uint64_t g_pass_serial = 0;        // passes opened so far (render thread)
 uint16_t g_vb_dirty_mask = 0xFFFF; // bit k: vertex stream k changed since last draw (skip resolve_read on unchanged streams)
 uint16_t g_ubo_dirty_mask[6] = {0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF}; // bit k: stage UBO slot k changed since last set 0 bind/push (NS1 XC3_BIND_SKIP)
 uint64_t g_ubo_bind_gen = 1;       // bumped on UBO binds; fb_memo ignores it for the layouts with !has_handle_in_ubo
@@ -1549,6 +1550,7 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
     }
     vkCmdBeginRendering(F->cb, &ri);
     P.open = true;
+    ++g_pass_serial;                // [nvn] pipe_skip: the targets of this pass are stamped at its first draw
     P.targets_clean = true;
     P.int_outputs = want_int_out;
     counters().passes.fetch_add(1, std::memory_order_relaxed);
@@ -4803,6 +4805,117 @@ void earlyz_stencil_state(bool prepass) {
     }
 }
 
+// ---- [nvn] pipe_skip: which draws may be skipped while their pipeline is still compiling --------------------------------------
+// A draw whose shader parts are not compiled yet is skipped while frames flow (nvn_gpl.cpp, gpl_async), so the render thread does not
+// wait for the compile. That is only harmless when the draw's targets are drawn again next frame: the frame shows one element missing
+// once. A target drawn once and then only sampled (a bake: an environment cube, a look-up table, a render to texture made when a menu
+// opens) would keep the hole for good. So every attachment (texture, level, layers) remembers the last two presents it was drawn in, and
+// a draw may be skipped only when its pass's targets were drawn within the last two presented frames, or are main targets: a plain 2D
+// image (one layer, level 0) with the window's shape and at least a quarter of its width and height, which a game redraws every frame (the
+// scene, its g-buffer, half and quarter resolution effect buffers). Those count without history, so the first frames after a load, whose
+// targets were not drawn during the loading screen, are skipped rather than built at once. Shadow maps (square), cube maps, arrays, look-up
+// tables and other small targets need the history. Otherwise the render thread builds what is missing at the draw, as while the game loads.
+//   recent (default): every attachment of the pass is a main target or was drawn in one of the last two frames.
+//   any: at least one was (a per-frame depth buffer with a colour target the frame before did not use).
+//   all: every draw may be skipped (the behaviour before this setting). never: no draw is skipped (as [nvn] gpl_async = false).
+enum class PipeSkip { Recent, Any, All, Never };
+PipeSkip pipe_skip_mode() {
+    static const PipeSkip m = [] {
+        const std::string v = nxrt::config_get_str("nvn", "pipe_skip", "recent");
+        const PipeSkip r = v == "any" ? PipeSkip::Any : v == "all" ? PipeSkip::All : (v == "never" || v == "off" || v == "0") ? PipeSkip::Never : PipeSkip::Recent;
+        static const char* const what[] = {"only draws into targets drawn in the last two frames", "draws into passes with a target drawn in the last two frames",
+                                           "every draw", "no draw (the render thread builds every missing pipeline)"};
+        NXLOG_I(kTag, "pipe_skip: draws skipped while their pipeline compiles: %s", what[static_cast<int>(r)]);
+        return r;
+    }();
+    return m;
+}
+struct TargetStamp { uint64_t last = 0, prev = 0; };   // presents + 1 at the last two frames a draw went into the target (0: never)
+std::unordered_map<uint64_t, TargetStamp> g_target_stamps;
+uint64_t g_stamped_serial = ~0ull;                     // the pass whose targets were stamped last
+uint64_t target_stamp_key(const Target& t) {
+    return static_cast<uint64_t>(t.tex->id) << 32 | static_cast<uint64_t>(t.level & 0xff) << 24 | static_cast<uint64_t>(t.layer & 0xfff) << 12 |
+           static_cast<uint64_t>(t.layers & 0xfff);
+}
+uint64_t stamp_frame() { return counters().presents.load(std::memory_order_relaxed) + 1; }
+int g_display_w = 0, g_display_h = 0;                 // the game's window texture size (render thread)
+bool main_target(const Target& t) {
+    const Texture* x = t.tex;
+    if (!g_display_w || !g_display_h || t.level != 0 || t.layers != 1 || t.layer != 0 || x->layers != 1 || x->b.target != NVN_TEXTURE_TARGET_2D) return false;
+    const int64_t w = x->b.width, h = x->b.height;
+    if (w * 4 < g_display_w || h * 4 < g_display_h || !h) return false;
+    const double a = static_cast<double>(w) / static_cast<double>(h), d = static_cast<double>(g_display_w) / static_cast<double>(g_display_h);
+    return a > d * 0.97 && a < d * 1.03;
+}
+// A draw of the open pass went in: its targets were drawn this frame. Once per pass.
+void stamp_pass_targets() {
+    if (g_stamped_serial == g_pass_serial) return;
+    g_stamped_serial = g_pass_serial;
+    const uint64_t now = stamp_frame();
+    if (g_target_stamps.size() > 16384)   // texture ids are never reused: forget targets not drawn for a while (they count as one-shot anyway)
+        for (auto it = g_target_stamps.begin(); it != g_target_stamps.end();) it = now - it->second.last > 600 ? g_target_stamps.erase(it) : std::next(it);
+    auto stamp = [&](const Target& t) {
+        if (!t.tex) return;
+        TargetStamp& e = g_target_stamps[target_stamp_key(t)];
+        if (e.last != now) e.prev = e.last, e.last = now;
+    };
+    for (uint32_t i = 0; i < P.ncolor && i < 8; ++i) stamp(P.color[i]);
+    stamp(P.depth);
+}
+bool target_recent(const Target& t, uint64_t now) {
+    auto it = g_target_stamps.find(target_stamp_key(t));
+    if (it == g_target_stamps.end()) return false;
+    const uint64_t before = it->second.last != now ? it->second.last : it->second.prev;   // the last frame before this one
+    return before && now - before <= 2;
+}
+// graphics_pipeline's DeferPolicy for the draw being recorded: may it be skipped until its pipeline is ready?
+bool draw_may_defer() {
+    const PipeSkip m = pipe_skip_mode();
+    if (m == PipeSkip::All) return true;
+    if (m == PipeSkip::Never) return false;
+    const uint64_t now = stamp_frame();
+    uint32_t n = 0, recent = 0;
+    auto look = [&](const Target& t) {
+        if (!t.tex) return true;
+        ++n;
+        if (target_recent(t, now) || main_target(t)) return ++recent, true;
+        return m != PipeSkip::Recent;
+    };
+    bool ok = true;
+    for (uint32_t i = 0; i < P.ncolor && i < 8 && ok; ++i) ok = look(P.color[i]);
+    if (ok) ok = look(P.depth);
+    ok = ok && (m == PipeSkip::Any ? recent > 0 : n > 0);
+    if (!ok) {   // the first one-shot passes, named (to check what the rule keeps from being skipped)
+        static int logged = 0;
+        if (logged < 60) {
+            ++logged;
+            std::string tg;
+            auto add = [&](const char* what, const Target& t) {
+                if (!t.tex) return;
+                char b[96];
+                const auto it = g_target_stamps.find(target_stamp_key(t));
+                char s[96];
+                std::snprintf(s, sizeof s, " %s %s level %u layer %u+%u last drawn %llu/%llu;", what, tex_desc(t.tex, b, sizeof b), t.level, t.layer, t.layers,
+                              static_cast<unsigned long long>(it != g_target_stamps.end() ? it->second.last : 0),
+                              static_cast<unsigned long long>(it != g_target_stamps.end() ? it->second.prev : 0));
+                tg += s;
+            };
+            for (uint32_t i = 0; i < P.ncolor && i < 8; ++i) add("rt", P.color[i]);
+            add("ds", P.depth);
+            NXLOG_I(kTag, "pipe_skip: frame %llu: one-shot pass (built at the draw instead of skipped): vs %s fs %s,%s", static_cast<unsigned long long>(now),
+                    S.stage[kVertex] ? S.stage[kVertex]->hash.c_str() : "-", S.stage[kFragment] ? S.stage[kFragment]->hash.c_str() : "-", tg.empty() ? " no targets" : tg.c_str());
+        }
+    }
+    return ok;
+}
+
+}  // namespace (reopened below)
+void note_display_size(int w, int h) {
+    g_display_w = w;
+    g_display_h = h;
+}
+namespace {
+
 // begin_draw's tail: decide, and get the pre-pass pipeline (the draw's own key with every colour write masked off).
 void earlyz_plan(const ProgLayout& pl) {
     g_earlyz_pending = false;
@@ -5424,7 +5537,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         ++g_rs.keys;
         GraphicsKey key;
         { RsScope rs(kRsKey); build_key(key, topo); }
-        { RsScope rs(kRsLookup); g_pipe = graphics_pipeline(key, *pl); }
+        { RsScope rs(kRsLookup); g_pipe = graphics_pipeline(key, *pl, draw_may_defer); }
         g_pipe_key = key;             // [nvn] earlyz: the depth pre-pass runs this key with the colour writes masked off
         g_pipe_key_valid = true;
         g_pipe_xfb = key.xfb != 0;
@@ -5445,6 +5558,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         }
     }
     if (!g_pipe) return false;
+    stamp_pass_targets();             // [nvn] pipe_skip: this pass's targets were drawn this frame
     // a draw inside a stream-out section that has no stream-out variant and nothing to render to has no effect
     if (g_xfb_active && !g_pipe_xfb && !P.ncolor && !S.depth_tex) return false;
     if (g_trace) {

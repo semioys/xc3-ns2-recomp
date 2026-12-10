@@ -56,6 +56,12 @@ std::mutex g_module_id_mu;
 std::unordered_map<VkShaderModule, SubgroupShader> g_module_subgroups;
 std::unordered_map<VkShaderModule, uint64_t> g_module_ids;   // every module create_module made: the hash of its words (module_content_id)
 std::atomic<uint64_t> g_built_at_draw{0};                    // whole pipelines built by the render thread at a draw
+std::atomic<uint64_t> g_built_at_draw_us{0};                 // ... their time (microseconds)
+std::atomic<uint64_t> g_compute_built{0}, g_compute_built_us{0};   // compute pipelines built by the render thread at a dispatch (no async path)
+// [nvn] pipe_skip: whole pipelines (keys the parts cannot serve: tessellation, a program without a fragment shader) built on the background
+// threads while their draws are skipped. Render thread.
+std::unordered_map<uint64_t, std::vector<std::pair<GraphicsKey, std::shared_ptr<PipeUpgrade>>>> g_whole_pending;
+std::atomic<uint64_t> g_whole_deferred{0}, g_whole_queued{0}, g_whole_blocked{0};
 std::atomic<bool> g_cache_dirty{false};
 std::atomic<uint32_t> g_new_since_save{0};      // pipelines and parts created since the cache file was last written
 std::atomic<bool> g_cache_big{false};         // the file loaded at start was large (a shader preparation made it): rewritten rarely, see pipeline_cache_dirty
@@ -1277,7 +1283,7 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
     return pipe;
 }
 
-VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
+VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, DeferPolicy may_defer) {
     const uint64_t h = key.hash();
     GfxFastSlot& fs = g_gfx_fast[h & (kGfxFastSlots - 1)];
     if (fs.gen == g_gfx_fast_gen && fs.hash == h && fs.key == key) {
@@ -1317,7 +1323,7 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
     }
     std::shared_ptr<PipeUpgrade> up;
     bool pending = false;
-    pipe = gpl_link(key, layout, later ? nullptr : &up, &pending); // linked from shader parts compiled ahead (null: not eligible or a part failed)
+    pipe = gpl_link(key, layout, later ? nullptr : &up, &pending, may_defer); // linked from shader parts compiled ahead (null: not eligible or a part failed)
     if (later) up = later;
     prewarm_record(key);                         // every key a draw asked for: the next run builds it from boot
     if (pending && !later) return VK_NULL_HANDLE;   // its parts are compiling in the background: the draw is skipped, the next one asks again
@@ -1336,11 +1342,69 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
         bucket.push_back({key, VK_NULL_HANDLE, VK_NULL_HANDLE, up});
         return VK_NULL_HANDLE;
     }
+    // [nvn] pipe_skip: a key the parts cannot serve is built whole on the background threads while its draws may be skipped (the same rule
+    // as for the parts). Stream-out draws are never skipped: what they write into buffers would be missing for good.
+    static const std::string skip_mode = config_get_str("nvn", "pipe_skip", "recent");
+    static const bool whole_async = skip_mode != "all" && skip_mode != "never" && skip_mode != "off" && skip_mode != "0";
+    std::shared_ptr<PipeUpgrade> in_flight;
+    std::vector<std::pair<GraphicsKey, std::shared_ptr<PipeUpgrade>>>* wp = nullptr;
+    size_t wi = 0;
+    if (whole_async && !key.xfb) {
+        if (auto it = g_whole_pending.find(h); it != g_whole_pending.end())
+            for (wi = 0; wi < it->second.size(); ++wi)
+                if (it->second[wi].first == key) { wp = &it->second; in_flight = it->second[wi].second; break; }
+        const bool may = gpl_defer_possible() && (!may_defer || may_defer());
+        if (!in_flight && may) {
+            if (auto q = gpl_queue_whole(key, layout)) {
+                g_whole_pending[h].push_back({key, q});
+                g_whole_queued.fetch_add(1, std::memory_order_relaxed);
+                g_whole_deferred.fetch_add(1, std::memory_order_relaxed);
+                return VK_NULL_HANDLE;
+            }
+        } else if (in_flight) {
+            if (in_flight->state.load(std::memory_order_acquire) == 0) {
+                if (may) {
+                    g_whole_deferred.fetch_add(1, std::memory_order_relaxed);
+                    return VK_NULL_HANDLE;
+                }
+                g_whole_blocked.fetch_add(1, std::memory_order_relaxed);   // a one-shot draw: wait for the build already under way
+                NXFT("pipe.wholewait");
+                const auto tw = std::chrono::steady_clock::now();          // (bounded: the queue is dropped when the back end stops)
+                while (in_flight->state.load(std::memory_order_acquire) == 0 && std::chrono::steady_clock::now() - tw < std::chrono::seconds(5))
+                    std::this_thread::yield();
+            }
+            const bool ran = in_flight->state.load(std::memory_order_acquire) != 0;
+            if (ran) {
+                pipe = in_flight->pipe;
+                in_flight->pipe = VK_NULL_HANDLE;
+            }
+            wp->erase(wp->begin() + static_cast<std::ptrdiff_t>(wi));
+            if (wp->empty()) g_whole_pending.erase(h);
+            if (!ran) in_flight.reset();                               // never ran (the back end is stopping): built here below
+        }
+        if (in_flight) {
+            if (pipe) ++g_pipeline_count;
+            bucket.push_back({key, pipe, VK_NULL_HANDLE, up});
+            return pipe;
+        }
+        if (!wp && !may && gpl_defer_possible()) g_whole_blocked.fetch_add(1, std::memory_order_relaxed);   // would have been skipped: one-shot targets
+    }
     NXFT("pipe.create");
+    const auto tb = std::chrono::steady_clock::now();
     pipe = build_graphics_pipeline(key, layout);
+    g_built_at_draw_us.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tb).count()),
+                                 std::memory_order_relaxed);
     if (pipe) {
         ++g_pipeline_count;
         g_built_at_draw.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb).count(); ms > 8.0 && gpl_defer_possible()) {
+        static int logged = 0;   // during play: why this one was not built in the background
+        if (logged++ < 40)
+            NXLOG_I(kTag, "whole pipeline built at the draw in %.1f ms during play (%s): vs %s fs %s gs %s, tessellation %d", ms,
+                    key.xfb ? "stream-out, never skipped" : !whole_async ? "pipe_skip all/never" : "one-shot targets or no background thread",
+                    key.stage[0] ? key.stage[0]->hash.c_str() : "-", key.stage[1] ? key.stage[1]->hash.c_str() : "-", key.stage[2] ? key.stage[2]->hash.c_str() : "-",
+                    key.patch_control_points ? 1 : 0);
     }
     bucket.push_back({key, pipe, VK_NULL_HANDLE, up});   // up: the key file's build, when one is under way, replaces this one (same pipeline)
     return pipe;
@@ -1362,7 +1426,11 @@ VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgLayout& layout) {
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size{};
         configure_guest_subgroup(ci.stage, subgroup_size);
         ci.layout = layout.layout;
+        const auto tb = std::chrono::steady_clock::now();
         const VkResult cr = create_compute_pipeline_tracked(vkdev(), g_cache, &ci, &pipe);
+        g_compute_built.fetch_add(1, std::memory_order_relaxed);
+        g_compute_built_us.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tb).count()),
+                                     std::memory_order_relaxed);
         if (cr != VK_SUCCESS) {
             NXLOG_E(kTag, "compute pipeline failed for %s", cs->hash.c_str());
             pipe = VK_NULL_HANDLE;
@@ -1998,6 +2066,16 @@ uint64_t module_content_id(VkShaderModule m) {
 }
 
 uint64_t pipelines_built_at_draw() { return g_built_at_draw.load(std::memory_order_relaxed); }
+void whole_defer_stats(uint64_t* deferred, uint64_t* queued, uint64_t* blocked) {
+    *deferred = g_whole_deferred.load(std::memory_order_relaxed);
+    *queued = g_whole_queued.load(std::memory_order_relaxed);
+    *blocked = g_whole_blocked.load(std::memory_order_relaxed);
+}
+void render_thread_builds(double* whole_ms, uint64_t* compute, double* compute_ms) {
+    *whole_ms = static_cast<double>(g_built_at_draw_us.load(std::memory_order_relaxed)) / 1000.0;
+    *compute = g_compute_built.load(std::memory_order_relaxed);
+    *compute_ms = static_cast<double>(g_compute_built_us.load(std::memory_order_relaxed)) / 1000.0;
+}
 
 // [nvn] spv_hot: ShaderCache::hot_poll replaced this shader's SPIR-V words. Every module made from the old words goes, and every pipeline that
 // used it, so the next draw that needs it builds both again from the new words. The program layouts (ProgLayout, the descriptor set layouts and

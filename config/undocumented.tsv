@@ -56,7 +56,6 @@ nvn	front_face_mode
 nvn	fs_debug	
 nvn	gfx_ssbo_readonly	
 nvn	gob_switch1	
-nvn	gpl_async	
 nvn	gpu_untile	
 nvn	hid_dbg	
 nvn	hot_state_file	

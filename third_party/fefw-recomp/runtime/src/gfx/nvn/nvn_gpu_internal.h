@@ -385,6 +385,7 @@ void trace_dump_targets();
 
 // ---- present -----------------------------------------------------------------------------------------------------------
 void present_on_render_thread(Window* w, int index, bool again = false);   // again: present_again (not counted as a game present)
+void note_display_size(int w, int h);   // nvn_replay.cpp, from the present: the game's size of the window texture ([nvn] pipe_skip's main targets)
 void present_again();
 
 }  // namespace nxrt::nvn::be::gpu
