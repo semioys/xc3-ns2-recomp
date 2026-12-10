@@ -1,5 +1,14 @@
 # Release notes
 
+## 0.0.4 (community build)
+
+- **Fixed: the 3D scene freezing for 1-3 s** in the field and in battle while the HUD kept moving (0.0.3 regression). Upstream PR #34 (a 0.665x floor on the dynamic resolution with `render_quality = native` / `lock_render_size`) is reverted; dynamic resolution and DLSS behave as in 0.0.2. Found by A/B testing on an RTX 5070 with DLSS DLAA.
+- The shader translator is unchanged from 0.0.3: updating from 0.0.3 does **not** re-translate the shader cache (updating from 0.0.2 or the official build still does, once).
+
+Upstream pull requests merged since 0.0.3 (as submitted):
+
+- (no new upstream PRs since 0.0.3)
+
 ## 0.0.3 (community build, semioys/xc3-ns2-recomp)
 
 Unofficial build: upstream 0.0.2 plus every pull request that was open upstream on 2026-12-10, merged as submitted
