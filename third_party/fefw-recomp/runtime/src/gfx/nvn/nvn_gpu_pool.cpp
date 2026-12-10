@@ -1910,6 +1910,28 @@ void mirror_capture_end(VkCommandBuffer cb) {
     memory_barrier(cb);
 }
 
+const uint8_t* resolve_cpu_read_safe(uint64_t gpu_address, uint64_t size) {
+    if (!gpu_address || !size) return nullptr;
+    MemoryPool* mp = nullptr;
+    PoolGpu* pg = nullptr;
+    uint64_t poff = 0;
+    const BufRef out = resolve_in_pool(gpu_address, size, &mp, &pg, &poff, /*need_import=*/false);
+    if (!out.ok || !pg || !pg->base || !mp || (mp->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) || out.avail < size) return nullptr;
+    if (g_mirror_on && pg->mirror) {
+        Mirror& m = *pg->mirror;
+        const uint64_t first = poff / kPageBytes, last = (poff + size - 1) / kPageBytes;
+        if (last < m.npages && !gpu_wr_done(m, first, last)) return nullptr;
+        if (mirror_capture_on()) {
+            const uint64_t hi = poff + size;
+            for (const CapWrite& w : g_cap_wr)
+                if (w.m == &m && w.lo < hi && poff < w.hi) return nullptr;
+            for (const PendingGfxSub& p : g_sub_gfx_partials)
+                if (p.m == &m && p.cap_id == m.cap_id && p.lo < hi && poff < p.hi) return nullptr;
+        }
+    }
+    return pg->base + poff;
+}
+
 BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use) {
     if (g_mirror_on && mirror_capture_on()) return mirror_capture_bind(gpu_address, size, false, false, use == kReadVertex);
     MemoryPool* mp = nullptr;

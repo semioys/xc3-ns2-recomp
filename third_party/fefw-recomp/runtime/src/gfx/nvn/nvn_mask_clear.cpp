@@ -77,13 +77,15 @@ void MaskClear::shutdown() {
     dev_ = nullptr;
 }
 
-VkPipeline MaskClear::pipeline_for(const Key& key) {
+VkPipeline MaskClear::pipeline_for(const VkFormat* color_formats, uint32_t count, VkFormat depth_format, bool has_stencil,
+                                   uint32_t index, uint32_t mask, uint32_t kind, uint32_t samples) {
+    std::string key;
+    for (uint32_t i = 0; i < count; ++i) key += std::to_string(static_cast<int>(color_formats[i])) + ",";
+    key += "|" + std::to_string(static_cast<int>(depth_format)) + (has_stencil ? "s" : "-");
+    key += "|" + std::to_string(index) + "|" + std::to_string(mask) + "|" + std::to_string(kind) + "|" + std::to_string(samples);
     auto it = pipelines_.find(key);
     if (it != pipelines_.end()) return it->second;
 
-    const auto format = static_cast<VkFormat>(std::get<0>(key));
-    const uint32_t count = std::get<1>(key), index = std::get<2>(key), mask = std::get<3>(key), kind = std::get<4>(key);
-    const auto samples = static_cast<VkSampleCountFlagBits>(std::get<5>(key));
     VkDevice d = dev_->device();
 
     VkPipelineShaderStageCreateInfo stages[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
@@ -105,7 +107,7 @@ VkPipeline MaskClear::pipeline_for(const Key& key) {
     rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     rs.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-    ms.rasterizationSamples = samples;
+    ms.rasterizationSamples = static_cast<VkSampleCountFlagBits>(samples);
 
     // The NVN mask is the VkColorComponentFlags bit layout (R = 1, G = 2, B = 4, A = 8). Only the attachment being cleared gets it.
     VkPipelineColorBlendAttachmentState cba[kMaxAttachments] = {};
@@ -119,13 +121,11 @@ VkPipeline MaskClear::pipeline_for(const Key& key) {
     ds.dynamicStateCount = 2;
     ds.pDynamicStates = dyn;
 
-    // Every colour attachment of the pass carries `format`. UNDEFINED entries would be legal only with the
-    // dynamicRenderingUnusedAttachments feature, which the device does not enable: VUID-vkCmdDraw-dynamicRenderingUnusedAttachments-08910.
-    VkFormat formats[kMaxAttachments];
-    for (uint32_t i = 0; i < count; ++i) formats[i] = format;
     VkPipelineRenderingCreateInfo pri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
     pri.colorAttachmentCount = count;
-    pri.pColorAttachmentFormats = formats;
+    pri.pColorAttachmentFormats = color_formats;
+    pri.depthAttachmentFormat = depth_format;
+    pri.stencilAttachmentFormat = has_stencil ? depth_format : VK_FORMAT_UNDEFINED;
 
     VkGraphicsPipelineCreateInfo gpi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &pri};
     gpi.stageCount = 2;
@@ -140,7 +140,7 @@ VkPipeline MaskClear::pipeline_for(const Key& key) {
     gpi.layout = layout_;
     VkPipeline pipe = VK_NULL_HANDLE;
     if (vkCreateGraphicsPipelines(d, VK_NULL_HANDLE, 1, &gpi, nullptr, &pipe) != VK_SUCCESS) {
-        NXLOG_E(kTag, "graphics pipeline failed (format %d, %u/%u attachments, mask 0x%x, kind %u)", static_cast<int>(format), index, count,
+        NXLOG_E(kTag, "graphics pipeline failed (format %d, %u/%u attachments, mask 0x%x, kind %u)", static_cast<int>(color_formats[index]), index, count,
                 mask, kind);
         return VK_NULL_HANDLE;
     }
@@ -250,9 +250,9 @@ bool MaskClear::record_depth_stencil(VkCommandBuffer cb, const VkFormat* color_f
     return true;
 }
 
-bool MaskClear::record(VkCommandBuffer cb, VkFormat color_format, uint32_t total_attachments, uint32_t attachment, uint32_t mask,
-                       uint32_t kind, const uint32_t value[4], VkRect2D rect, uint32_t sample_count) {
-    if (!dev_) return false;
+bool MaskClear::record(VkCommandBuffer cb, const VkFormat* color_formats, uint32_t total_attachments, VkFormat depth_format, bool has_stencil,
+                       uint32_t attachment, uint32_t mask, uint32_t kind, const uint32_t value[4], VkRect2D rect, uint32_t sample_count) {
+    if (!dev_ || !color_formats) return false;
     if (total_attachments == 0 || total_attachments > kMaxAttachments || attachment >= total_attachments || kind > 2) return false;
     if (sample_count == 0 || (sample_count & (sample_count - 1)) != 0 || sample_count > 64) return false;
     mask &= 0xF;
@@ -264,7 +264,7 @@ bool MaskClear::record(VkCommandBuffer cb, VkFormat color_format, uint32_t total
     if (x1 <= x0 || y1 <= y0) return true;
     const uint32_t w = static_cast<uint32_t>(x1 - x0), h = static_cast<uint32_t>(y1 - y0);
 
-    const VkPipeline pipe = pipeline_for(Key{static_cast<int>(color_format), total_attachments, attachment, mask, kind, sample_count});
+    const VkPipeline pipe = pipeline_for(color_formats, total_attachments, depth_format, has_stencil, attachment, mask, kind, sample_count);
     if (!pipe) return false;
 
     // 32 bytes of push constants: the colour, then zeros (the shaders read the first 16).
@@ -279,6 +279,14 @@ bool MaskClear::record(VkCommandBuffer cb, VkFormat color_format, uint32_t total
     vkCmdPushConstants(cb, layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, kPushBytes, pc);
     vkCmdDraw(cb, 3, 1, 0, 0);
     return true;
+}
+
+bool MaskClear::record(VkCommandBuffer cb, VkFormat color_format, uint32_t total_attachments, uint32_t attachment, uint32_t mask,
+                       uint32_t kind, const uint32_t value[4], VkRect2D rect, uint32_t sample_count) {
+    if (total_attachments == 0 || total_attachments > kMaxAttachments) return false;
+    VkFormat formats[kMaxAttachments];
+    for (uint32_t i = 0; i < total_attachments; ++i) formats[i] = color_format;
+    return record(cb, formats, total_attachments, VK_FORMAT_UNDEFINED, false, attachment, mask, kind, value, rect, sample_count);
 }
 
 }  // namespace nxrt::nvn::be

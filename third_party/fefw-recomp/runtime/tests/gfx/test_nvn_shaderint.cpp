@@ -141,6 +141,42 @@ Block& imgtex_cs_block() {
     return b;
 }
 
+static const uint32_t kSpvPosVs[] = {
+    0x07230203u, 0x00010000u, 0x000d000bu, 0x0000001bu, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+    0x0007000fu, 0x00000000u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000du, 0x00000012u, 0x00030003u,
+    0x00000002u, 0x000001c2u, 0x000a0004u, 0x475f4c47u, 0x4c474f4fu, 0x70635f45u, 0x74735f70u, 0x5f656c79u,
+    0x656e696cu, 0x7269645fu, 0x69746365u, 0x00006576u, 0x00080004u, 0x475f4c47u, 0x4c474f4fu, 0x6e695f45u,
+    0x64756c63u, 0x69645f65u, 0x74636572u, 0x00657669u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u,
+    0x00060005u, 0x0000000bu, 0x505f6c67u, 0x65567265u, 0x78657472u, 0x00000000u, 0x00060006u, 0x0000000bu,
+    0x00000000u, 0x505f6c67u, 0x7469736fu, 0x006e6f69u, 0x00070006u, 0x0000000bu, 0x00000001u, 0x505f6c67u,
+    0x746e696fu, 0x657a6953u, 0x00000000u, 0x00070006u, 0x0000000bu, 0x00000002u, 0x435f6c67u, 0x4470696cu,
+    0x61747369u, 0x0065636eu, 0x00070006u, 0x0000000bu, 0x00000003u, 0x435f6c67u, 0x446c6c75u, 0x61747369u,
+    0x0065636eu, 0x00030005u, 0x0000000du, 0x00000000u, 0x00040005u, 0x00000012u, 0x705f6e69u, 0x0000736fu,
+    0x00030047u, 0x0000000bu, 0x00000002u, 0x00050048u, 0x0000000bu, 0x00000000u, 0x0000000bu, 0x00000000u,
+    0x00050048u, 0x0000000bu, 0x00000001u, 0x0000000bu, 0x00000001u, 0x00050048u, 0x0000000bu, 0x00000002u,
+    0x0000000bu, 0x00000003u, 0x00050048u, 0x0000000bu, 0x00000003u, 0x0000000bu, 0x00000004u, 0x00040047u,
+    0x00000012u, 0x0000001eu, 0x00000000u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u,
+    0x00030016u, 0x00000006u, 0x00000020u, 0x00040017u, 0x00000007u, 0x00000006u, 0x00000004u, 0x00040015u,
+    0x00000008u, 0x00000020u, 0x00000000u, 0x0004002bu, 0x00000008u, 0x00000009u, 0x00000001u, 0x0004001cu,
+    0x0000000au, 0x00000006u, 0x00000009u, 0x0006001eu, 0x0000000bu, 0x00000007u, 0x00000006u, 0x0000000au,
+    0x0000000au, 0x00040020u, 0x0000000cu, 0x00000003u, 0x0000000bu, 0x0004003bu, 0x0000000cu, 0x0000000du,
+    0x00000003u, 0x00040015u, 0x0000000eu, 0x00000020u, 0x00000001u, 0x0004002bu, 0x0000000eu, 0x0000000fu,
+    0x00000000u, 0x00040017u, 0x00000010u, 0x00000006u, 0x00000003u, 0x00040020u, 0x00000011u, 0x00000001u,
+    0x00000010u, 0x0004003bu, 0x00000011u, 0x00000012u, 0x00000001u, 0x0004002bu, 0x00000006u, 0x00000014u,
+    0x3f800000u, 0x00040020u, 0x00000019u, 0x00000003u, 0x00000007u, 0x00050036u, 0x00000002u, 0x00000004u,
+    0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x0004003du, 0x00000010u, 0x00000013u, 0x00000012u,
+    0x00050051u, 0x00000006u, 0x00000015u, 0x00000013u, 0x00000000u, 0x00050051u, 0x00000006u, 0x00000016u,
+    0x00000013u, 0x00000001u, 0x00050051u, 0x00000006u, 0x00000017u, 0x00000013u, 0x00000002u, 0x00070050u,
+    0x00000007u, 0x00000018u, 0x00000015u, 0x00000016u, 0x00000017u, 0x00000014u, 0x00050041u, 0x00000019u,
+    0x0000001au, 0x0000000du, 0x0000000fu, 0x0003003eu, 0x0000001au, 0x00000018u, 0x000100fdu, 0x00010038u,
+};
+
+Block& pos_vs_block() {
+    static Block b = make_block(6, 0, spv(kSpvPosVs), "");
+    return b;
+}
+
 // The shader cache of these scenes, written once and made [nvn] shader_cache before the back end opens its cache (install_backend).
 bool cache_ready() {
     static int state = -1;
@@ -151,7 +187,7 @@ bool cache_ready() {
     fs::remove_all(dir.parent_path(), ec);
     fs::create_directories(dir, ec);
     std::string tsv = "hash\tstage\tstatus\tresources\n";
-    for (Block* b : {&vs_block(), &push_fs_block(), &pool_fs_block(), &push_cs_block(), &imgtex_cs_block()}) {
+    for (Block* b : {&vs_block(), &push_fs_block(), &pool_fs_block(), &push_cs_block(), &imgtex_cs_block(), &pos_vs_block()}) {
         const std::string h = shader_hash(b->code.data(), static_cast<uint32_t>(b->code.size()));
         std::ofstream(dir / (h + ".spv"), std::ios::binary).write(reinterpret_cast<const char*>(b->spirv.data()), static_cast<std::streamsize>(b->spirv.size() * 4));
         tsv += h + "\t-\tok\t" + b->resources + "\n";
@@ -611,4 +647,135 @@ NXTEST(pool_arrays_sample_by_handle) {
     CHECK_EQ(s1.draws - s0.draws, 8ull);
     CHECK_EQ(s1.draws_skipped - s0.draws_skipped, 0ull);
     CHECK_EQ(app.validation().errors, 0ull);
+}
+
+NXTEST(vb_realign_unaligned_offset_and_stride) {
+    REQUIRE(cache_ready());
+    // This case checks the vertex fetch, not pipeline libraries: with [nvn] gpl on, the first draw of a fresh program came out
+    // black under CPU load (6 of 6 runs with 16 busy cores, also with gpl_async off; 0 of 4 with gpl off), which made the case
+    // fail at random. Whole pipelines for its draws, and [nvn] gpl back to what it was when the case ends.
+    struct GplOff {
+        std::string prev = nxrt::config_get_str("nvn", "gpl", "1");
+        GplOff() { nxrt::config_set("nvn", "gpl", "0"); }
+        ~GplOff() { nxrt::config_set("nvn", "gpl", prev.c_str()); }
+    } gpl_off;
+    App app;
+    App::Opts o;
+    o.width = kW;
+    o.height = kH;
+    REQUIRE_WHY(app.init(o), app.error.c_str());
+    App::ShaderBlob vs = blob(pos_vs_block(), "vertex"), fs = blob(push_fs_block(), "fragment");
+    auto prog = app.make_program({&vs, &fs});
+    REQUIRE(prog != nullptr);
+    auto& api = app.api;
+    auto push = nvn2_proc<PushFn>("nvnCommandBufferPushGraphicsConstants");
+    REQUIRE(push);
+    auto rt = app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH, 0, 1, false);
+    REQUIRE(rt != nullptr);
+    const App::Buf out = app.make_buffer(static_cast<size_t>(kW) * kH * 4);
+    const float tri[9] = {-1.0f, -1.0f, 0.0f, 3.0f, -1.0f, 0.0f, -1.0f, 3.0f, 0.0f};
+    const float magenta[4] = {1.0f, 0.0f, 1.0f, 1.0f};
+    const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+
+    auto run_vb_case = [&](size_t addr_bias, size_t stride, const char* label) {
+        App::Buf vb = app.make_buffer(addr_bias + stride * 3 + 16);
+        std::memset(vb.ptr, 0xCC, vb.size);
+        for (size_t i = 0; i < 3; ++i) std::memcpy(vb.ptr + addr_bias + i * stride, &tri[i * 3], 12);
+        const auto px = render(app, prog.get(), *rt, out, [&](NVNcommandBuffer* c) {
+            api.nvnCommandBufferClearColor(c, 0, black, NVN_CLEAR_COLOR_MASK_RGBA);
+            NVNvertexAttribState a;
+            api.nvnVertexAttribStateSetDefaults(&a);
+            api.nvnVertexAttribStateSetFormat(&a, NVN_FORMAT_RGB32F, 0);
+            api.nvnVertexAttribStateSetStreamIndex(&a, 0);
+            NVNvertexStreamState st;
+            api.nvnVertexStreamStateSetDefaults(&st);
+            api.nvnVertexStreamStateSetStride(&st, static_cast<ptrdiff_t>(stride));
+            api.nvnCommandBufferBindVertexAttribState(c, 1, &a);
+            api.nvnCommandBufferBindVertexStreamState(c, 1, &st);
+            api.nvnCommandBufferBindVertexBuffer(c, 0, vb.address + addr_bias, stride * 3);
+            push(c, 0, 16, sizeof magenta, magenta);
+        });
+        CHECK(all_pixels(px, 255, 0, 255, 255, 1, label));
+    };
+
+    run_vb_case(0, 12, "aligned ref");
+    run_vb_case(2, 12, "unaligned offset (2 mod 4)");
+    run_vb_case(0, 14, "unaligned stride (14)");
+    run_vb_case(2, 14, "unaligned offset + stride (2 mod 4, stride 14)");
+
+    // Stride-10 16-bit half-float position stream (need = 2, 10 % 2 == 0): must render cleanly without repacking.
+    {
+        auto f32_to_f16 = [](float f) -> uint16_t {
+            uint32_t u = 0;
+            std::memcpy(&u, &f, 4);
+            const uint16_t sign = static_cast<uint16_t>((u >> 16) & 0x8000u);
+            const int exp = static_cast<int>((u >> 23) & 0xff) - 127 + 15;
+            const uint16_t mant = static_cast<uint16_t>((u >> 13) & 0x3ffu);
+            if (exp <= 0) return sign;
+            return static_cast<uint16_t>(sign | (exp << 10) | mant);
+        };
+        App::Buf vb = app.make_buffer(64);
+        std::memset(vb.ptr, 0, vb.size);
+        for (size_t i = 0; i < 3; ++i) {
+            uint16_t h[3] = {f32_to_f16(tri[i * 3]), f32_to_f16(tri[i * 3 + 1]), f32_to_f16(tri[i * 3 + 2])};
+            std::memcpy(vb.ptr + i * 10, h, 6);
+        }
+        const auto px = render(app, prog.get(), *rt, out, [&](NVNcommandBuffer* c) {
+            api.nvnCommandBufferClearColor(c, 0, black, NVN_CLEAR_COLOR_MASK_RGBA);
+            NVNvertexAttribState a;
+            api.nvnVertexAttribStateSetDefaults(&a);
+            api.nvnVertexAttribStateSetFormat(&a, NVN_FORMAT_RGB16F, 0);
+            api.nvnVertexAttribStateSetStreamIndex(&a, 0);
+            NVNvertexStreamState st;
+            api.nvnVertexStreamStateSetDefaults(&st);
+            api.nvnVertexStreamStateSetStride(&st, 10);
+            api.nvnCommandBufferBindVertexAttribState(c, 1, &a);
+            api.nvnCommandBufferBindVertexStreamState(c, 1, &st);
+            api.nvnCommandBufferBindVertexBuffer(c, 0, vb.address, 30);
+            push(c, 0, 16, sizeof magenta, magenta);
+        });
+        CHECK(all_pixels(px, 255, 0, 255, 255, 1, "stride-10 RGB16F (need=2, untouched)"));
+    }
+    CHECK_EQ(app.validation().errors, 0ull);
+    CHECK_EQ(app.validation().warnings, 0ull);
+}
+
+NXTEST(rgbx_target_dst_alpha_blend_treats_alpha_as_one) {
+    REQUIRE(cache_ready());
+    App app;
+    App::Opts o;
+    o.width = kW;
+    o.height = kH;
+    REQUIRE_WHY(app.init(o), app.error.c_str());
+    App::ShaderBlob vs = blob(vs_block(), "vertex"), fs = blob(push_fs_block(), "fragment");
+    auto prog = app.make_program({&vs, &fs});
+    REQUIRE(prog != nullptr);
+    auto& api = app.api;
+    auto push = nvn2_proc<PushFn>("nvnCommandBufferPushGraphicsConstants");
+    REQUIRE(push);
+    auto rt = app.make_texture_2d(NVN_FORMAT_RGBX8, kW, kH, 0, 1, false);
+    REQUIRE(rt != nullptr);
+    const App::Buf out = app.make_buffer(static_cast<size_t>(kW) * kH * 4);
+    const float bg[4] = {0.2f, 0.4f, 0.6f, 0.0f};      // stored 4th channel is 0.0
+    const float fg[4] = {0.8f, 0.2f, 0.1f, 0.5f};      // expected output when DST_ALPHA == 1.0
+
+    const auto px = render(app, prog.get(), *rt, out, [&](NVNcommandBuffer* c) {
+        api.nvnCommandBufferClearColor(c, 0, bg, NVN_CLEAR_COLOR_MASK_RGBA);
+        NVNcolorState cs;
+        api.nvnColorStateSetDefaults(&cs);
+        api.nvnColorStateSetBlendEnable(&cs, 0, 1);
+        NVNblendState bs;
+        api.nvnBlendStateSetDefaults(&bs);
+        api.nvnBlendStateSetBlendTarget(&bs, 0);
+        api.nvnBlendStateSetBlendFunc(&bs, NVN_BLEND_FUNC_DST_ALPHA, NVN_BLEND_FUNC_ONE_MINUS_DST_ALPHA,
+                                      NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO);
+        api.nvnBlendStateSetBlendEquation(&bs, NVN_BLEND_EQUATION_ADD, NVN_BLEND_EQUATION_ADD);
+        api.nvnCommandBufferBindColorState(c, &cs);
+        api.nvnCommandBufferBindBlendState(c, &bs);
+        push(c, 0, 16, sizeof fg, fg);
+    });
+    // RGBX has no alpha channel: DST_ALPHA=1, ONE_MINUS_DST_ALPHA=0 => output RGB must be fg (204, 51, 26), not bg (51, 102, 153).
+    CHECK(all_pixels(px, 204, 51, 26, -1, 2, "RGBX8 DST_ALPHA blend"));
+    CHECK_EQ(app.validation().errors, 0ull);
+    CHECK_EQ(app.validation().warnings, 0ull);
 }

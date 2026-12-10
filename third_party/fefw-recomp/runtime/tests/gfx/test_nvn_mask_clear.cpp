@@ -345,3 +345,121 @@ NXTEST(rejects_bad_arguments_and_draws_nothing_for_empty_masks_or_rects) {
     CHECK(r.mc.record(VK_NULL_HANDLE, fmt, 1, 0, 0xF, 0, v, VkRect2D{{0, 0}, {0, 5}}, 1));   // empty rectangle
     teardown(r);
 }
+
+NXTEST(mixed_mrt_and_depth_attachment_clear) {
+    Rig r;
+    REQUIRE(make_rig(r));
+    Device& dev = *r.dev;
+    const VkFormat fmts[2] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT};
+    const VkFormat ds_fmt = VK_FORMAT_D32_SFLOAT_S8_UINT;
+    Image c0, c1, ds;
+    ImageDesc d0;
+    d0.format = fmts[0]; d0.width = kW; d0.height = kH;
+    d0.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    d0.name = "mrt c0";
+    ImageDesc d1;
+    d1.format = fmts[1]; d1.width = kW; d1.height = kH;
+    d1.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    d1.name = "mrt c1";
+    ImageDesc dd;
+    dd.format = ds_fmt; dd.width = kW; dd.height = kH;
+    dd.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    dd.name = "mrt ds";
+    std::string why;
+    REQUIRE(dev.create_image(d0, &c0, &why) == VK_SUCCESS);
+    REQUIRE(dev.create_image(d1, &c1, &why) == VK_SUCCESS);
+    REQUIRE(dev.create_image(dd, &ds, &why) == VK_SUCCESS);
+
+    const VkDeviceSize b0 = static_cast<VkDeviceSize>(kW) * kH * 4;
+    const VkDeviceSize b1 = static_cast<VkDeviceSize>(kW) * kH * 8;
+    Buffer rb;
+    REQUIRE(dev.create_buffer(b0 + b1, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryUse::Readback, &rb, "mrt rb") == VK_SUCCESS);
+
+    uint32_t prev[4], val[4];
+    values_for(kRGBA8, prev, val);
+
+    bool ok0 = false, ok1 = false;
+    const bool ok = dev.submit_once([&](VkCommandBuffer cb) {
+        auto bar = [&](VkImage img, VkImageAspectFlags asp, VkImageLayout old_l, VkImageLayout new_l,
+                       VkPipelineStageFlags2 src_s, VkAccessFlags2 src_a, VkPipelineStageFlags2 dst_s, VkAccessFlags2 dst_a) {
+            VkImageMemoryBarrier2 b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+            b.srcStageMask = src_s; b.srcAccessMask = src_a;
+            b.dstStageMask = dst_s; b.dstAccessMask = dst_a;
+            b.oldLayout = old_l; b.newLayout = new_l;
+            b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = img;
+            b.subresourceRange = {asp, 0, 1, 0, 1};
+            VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            di.imageMemoryBarrierCount = 1;
+            di.pImageMemoryBarriers = &b;
+            vkCmdPipelineBarrier2(cb, &di);
+        };
+        bar(c0.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        bar(c1.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        bar(ds.image, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+
+        VkRenderingAttachmentInfo atts[2] = {};
+        for (int i = 0; i < 2; ++i) {
+            atts[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            atts[i].imageView = (i == 0 ? c0.view : c1.view);
+            atts[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            atts[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            atts[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            std::memcpy(atts[i].clearValue.color.uint32, prev, sizeof prev);
+        }
+        VkRenderingAttachmentInfo da = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        da.imageView = ds.view;
+        da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        da.clearValue.depthStencil = {1.0f, 0};
+        VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = kFull;
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 2;
+        ri.pColorAttachments = atts;
+        ri.pDepthAttachment = &da;
+        ri.pStencilAttachment = &da;
+        vkCmdBeginRendering(cb, &ri);
+        ok0 = r.mc.record(cb, fmts, 2, ds_fmt, true, 0, 0x5, 0, val, kSub, 1);
+        ok1 = r.mc.record(cb, fmts, 2, ds_fmt, true, 1, 0xA, 0, val, kSub, 1);
+        vkCmdEndRendering(cb);
+
+        bar(c0.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        bar(c1.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        VkBufferImageCopy reg = {};
+        reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        reg.imageExtent = {kW, kH, 1};
+        vkCmdCopyImageToBuffer(cb, c0.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buffer, 1, &reg);
+        reg.bufferOffset = b0;
+        vkCmdCopyImageToBuffer(cb, c1.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buffer, 1, &reg);
+    });
+    CHECK(ok && ok0 && ok1);
+    dev.invalidate_buffer(rb);
+    const uint8_t* base = static_cast<const uint8_t*>(rb.mapped);
+    uint64_t wrong = 0;
+    for (uint32_t y = 0; y < kH; ++y) {
+        for (uint32_t x = 0; x < kW; ++x) {
+            const bool inside = static_cast<int32_t>(x) >= kSub.offset.x && static_cast<int32_t>(x) < kSub.offset.x + static_cast<int32_t>(kSub.extent.width) &&
+                                static_cast<int32_t>(y) >= kSub.offset.y && static_cast<int32_t>(y) < kSub.offset.y + static_cast<int32_t>(kSub.extent.height);
+            const uint8_t* p0 = base + (static_cast<size_t>(y) * kW + x) * 4;
+            const uint8_t* p1 = base + b0 + (static_cast<size_t>(y) * kW + x) * 8;
+            for (uint32_t c = 0; c < 4; ++c) {
+                if (std::fabs(stored(kRGBA8, p0, c) - expected(kRGBA8, (inside && ((0x5u >> c) & 1u)) ? val : prev, c)) > tolerance(kRGBA8)) ++wrong;
+                if (std::fabs(stored(kRGBA16F, p1, c) - expected(kRGBA16F, (inside && ((0xAu >> c) & 1u)) ? val : prev, c)) > tolerance(kRGBA16F)) ++wrong;
+            }
+        }
+    }
+    CHECK_EQ(wrong, 0ull);
+    dev.destroy_buffer(rb);
+    dev.destroy_image(ds);
+    dev.destroy_image(c1);
+    dev.destroy_image(c0);
+    teardown(r);
+}

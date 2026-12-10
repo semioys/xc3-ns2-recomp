@@ -157,6 +157,8 @@ bool mirror_enabled();
 enum ReadUse { kReadVertex = 0, kReadIndex = 1, kReadUniform = 2, kReadVertexInst = 3 };
 enum WriteUse { kWriteStorage = 0, kWriteXfb = 1, kWriteImageCopy = 2, kWriteUpdate = 3, kWriteFill = 4, kWriteCopy = 5 };
 BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use);
+// Host pointer for [gpu_address, +size) when the range lives in a CPU-accessible pool and has no in-flight GPU write; else nullptr.
+const uint8_t* resolve_cpu_read_safe(uint64_t gpu_address, uint64_t size);
 // The device-local copy of [gpu_address, +size) for the compute shadows (nvn_replay.cpp): its chunk and offset (buf null: no copy for it, or the
 // range spans two chunks), and whether the copy holds the pool's bytes right now. Call it before note_gpu_write invalidates the range.
 struct MirrorSpan { VkBuffer buf = VK_NULL_HANDLE; VkDeviceSize offset = 0; bool valid = false; VkDeviceSize avail = 0; };   // avail: bytes to the chunk's end

@@ -419,8 +419,11 @@ bool gw_settled(uint64_t addr, uint64_t size) {
     return true;
 }
 
+inline void vb_realign_cache_clear();
+
 void gpu_wrote(uint64_t addr, uint64_t size, int use) {
     note_gw(addr, size);
+    vb_realign_cache_clear();
     if (note_gpu_write(addr, size, use)) {
         g_dirty |= kVb | kDesc;
         g_vb_dirty_mask = 0xFFFF;
@@ -434,7 +437,162 @@ VkPrimitiveTopology g_pipe_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
 bool g_restart = false, g_restart_valid = false;
 uint32_t g_key_attr_count = 0;
 uint8_t g_key_binding[16] = {};
+uint8_t g_key_bind_align[16] = {};  // required component alignment (1/2/4/8) per binding for [nvn] vb_realign
 uint32_t g_key_inst_mask = 0;   // bit b set when current pipeline binding b is per-instance (divisor > 0)
+
+// ---- [nvn] vb_realign: AMD/non-NVIDIA unaligned vertex stream copy & stride repack -------------------------------------------
+// Maxwell allows 32-bit vertex fetches from offsets or strides not divisible by 4; AMD RDNA drivers silently round down, turning
+// meshes into exploding polygon sheets. Only streams whose attributes actually require alignment > 1 are touched: 16-bit/8-bit
+// streams like stride-10 tree canopies have need=2 (10 % 2 == 0) and stay untouched (s1src maxwell.md check 22).
+constexpr uint64_t kVbRealignMax = 16ull << 20;
+constexpr uint32_t kVbRealignCacheSlots = 64;
+struct VbRealignCacheEntry {
+    uint64_t addr = 0;
+    uint64_t bytes = 0;
+    VkDeviceSize in_stride = 0;
+    VkDeviceSize out_stride = 0;
+    VkDeviceSize out_size = 0;
+    UploadAlloc u;
+};
+VbRealignCacheEntry g_vb_realign_cache[kVbRealignCacheSlots];
+uint32_t g_vb_realign_cache_n = 0;
+uint32_t g_vb_realign_cache_next = 0;
+uint64_t g_vb_realign_off_hits = 0, g_vb_realign_stride_hits = 0, g_vb_realign_cache_hits = 0, g_vb_realign_bytes = 0;
+inline void vb_realign_cache_clear() { g_vb_realign_cache_n = 0; g_vb_realign_cache_next = 0; }
+
+uint32_t vb_format_align(VkFormat f) {
+    if (f == VK_FORMAT_UNDEFINED) return 1;
+    if (f >= VK_FORMAT_R8_UNORM && f <= VK_FORMAT_B8G8R8A8_SRGB) return 1;
+    if (f >= VK_FORMAT_R16_UNORM && f <= VK_FORMAT_R16G16B16A16_SFLOAT) return 2;
+    if (f >= VK_FORMAT_R64_UINT && f <= VK_FORMAT_R64G64B64A64_SFLOAT) return 8;
+    return 4;
+}
+
+int vb_realign_mode() {
+    static const int cfg = []() {
+        const std::string v = nxrt::config_get_str("nvn", "vb_realign", "auto");
+        if (v == "auto" || v.empty()) return -1;
+        if (v == "0" || v == "off" || v == "false") return 0;
+        if (v == "1") return 1;
+        return 2;
+    }();
+    const int mode = (cfg < 0) ? (device().properties().vendorID != 0x10DEu ? 2 : 0) : cfg;
+    static const bool logged = [&]() {
+        const char* desc = mode == 0 ? "off" : (mode == 1 ? "1 (offset only)" : "2 (offset + stride repack)");
+        NXLOG_I(kTag, "vb_realign: %s (vendor 0x%x, [nvn] vb_realign)", desc, device().properties().vendorID);
+        return true;
+    }();
+    (void)logged;
+    return mode;
+}
+
+void log_vb_realign_layout(uint64_t addr, VkDeviceSize in_stride, VkDeviceSize out_stride, uint32_t binding, uint32_t need, VkDeviceSize br_off) {
+    static uint64_t seen[24];
+    static int nseen = 0;
+    if (nseen >= 24) return;
+    uint64_t h = (in_stride * 0x9e3779b97f4a7c15ull) ^ (out_stride * 0xbf58476d1ce4e5b9ull) ^ (static_cast<uint64_t>(need) << 3) ^ (br_off & 7ull);
+    char detail[256];
+    int at = std::snprintf(detail, sizeof detail, "off%%8=%llu stride %llu->%llu need %u:",
+                           static_cast<unsigned long long>(br_off & 7ull), static_cast<unsigned long long>(in_stride),
+                           static_cast<unsigned long long>(out_stride), need);
+    for (uint32_t i = 0; i < g_pipe_key.attr_count; ++i) {
+        const KeyAttr& a = g_pipe_key.attr[i];
+        if (a.binding != binding) continue;
+        h = (h ^ (static_cast<uint64_t>(a.format) << 16 | a.offset)) * 0x100000001b3ull;
+        if (at < static_cast<int>(sizeof detail) - 28)
+            at += std::snprintf(detail + at, sizeof detail - at, " loc%u:vk%d+%u", a.location, static_cast<int>(a.format), a.offset);
+    }
+    for (int i = 0; i < nseen; ++i) if (seen[i] == h) return;
+    seen[nseen++] = h;
+    NXLOG_I(kTag, "vb_realign: stream 0x%llx %s (%s)", static_cast<unsigned long long>(addr),
+            out_stride != in_stride ? "repacked" : "copied", detail);
+}
+
+bool vb_realign_stream(uint32_t binding, const GState::Bind& vb, VkDeviceSize br_off, VkDeviceSize br_avail,
+                       VkDeviceSize want_stride, uint32_t need, int mode,
+                       VkBuffer* out_buf, VkDeviceSize* out_off, VkDeviceSize* out_size, VkDeviceSize* out_stride) {
+    if (mode <= 0 || need <= 1 || !vb.addr || !F) return false;
+    const bool need_off = (br_off % need) != 0;
+    const bool need_stride = (mode >= 2 && want_stride > 0 && (want_stride % need) != 0);
+    if (!need_off && !need_stride) return false;
+
+    const VkDeviceSize align_to = std::max<VkDeviceSize>(4, need);
+    const VkDeviceSize eff_stride = need_stride ? ((want_stride + align_to - 1) & ~(align_to - 1)) : want_stride;
+    const uint64_t bytes = vb.size ? std::min<uint64_t>(vb.size, br_avail) : 0;
+    if (!bytes || bytes > kVbRealignMax) {
+        static bool logged_size = false;
+        if (!logged_size) {
+            logged_size = true;
+            NXLOG_W(kTag, "vb_realign: vertex stream 0x%llx (stride %llu, size %llu) is unaligned for %u-byte components and is bound as it is",
+                    static_cast<unsigned long long>(vb.addr), static_cast<unsigned long long>(want_stride),
+                    static_cast<unsigned long long>(vb.size), need);
+        }
+        return false;
+    }
+    if (!gw_settled(vb.addr, bytes)) {
+        static bool logged_gpuwr = false;
+        if (!logged_gpuwr) {
+            logged_gpuwr = true;
+            NXLOG_W(kTag, "vb_realign: vertex stream 0x%llx (stride %llu) has an in-flight GPU write and cannot be CPU-realigned",
+                    static_cast<unsigned long long>(vb.addr), static_cast<unsigned long long>(want_stride));
+        }
+        return false;
+    }
+    for (uint32_t i = 0; i < g_vb_realign_cache_n; ++i) {
+        const VbRealignCacheEntry& e = g_vb_realign_cache[i];
+        if (e.addr == vb.addr && e.bytes == bytes && e.in_stride == want_stride && e.out_stride == eff_stride) {
+            *out_buf = e.u.buffer;
+            *out_off = e.u.offset;
+            *out_size = e.out_size;
+            *out_stride = e.out_stride;
+            ++g_vb_realign_cache_hits;
+            return true;
+        }
+    }
+    const uint8_t* src = resolve_cpu_read_safe(vb.addr, bytes);
+    if (!src) {
+        static bool logged_unreadable = false;
+        if (!logged_unreadable) {
+            logged_unreadable = true;
+            NXLOG_W(kTag, "vb_realign: vertex stream 0x%llx (stride %llu, %llu bytes) is not CPU-readable for %u-byte realignment and is bound as it is",
+                    static_cast<unsigned long long>(vb.addr), static_cast<unsigned long long>(want_stride),
+                    static_cast<unsigned long long>(bytes), need);
+        }
+        return false;
+    }
+    uint64_t out_bytes = bytes;
+    if (need_stride) {
+        const uint64_t count = (bytes + want_stride - 1) / want_stride;
+        out_bytes = count * eff_stride;
+        if (out_bytes > (kVbRealignMax * 2)) return false;
+    }
+    UploadAlloc u = F->upload(out_bytes, 16);
+    if (!u) return false;
+    if (!need_stride) {
+        std::memcpy(u.ptr, src, static_cast<size_t>(bytes));
+        ++g_vb_realign_off_hits;
+    } else {
+        uint8_t* dst = static_cast<uint8_t*>(u.ptr);
+        const uint64_t count = (bytes + want_stride - 1) / want_stride;
+        for (uint64_t i = 0; i < count; ++i) {
+            const uint64_t at = i * want_stride;
+            const size_t len = static_cast<size_t>(std::min<uint64_t>(want_stride, bytes - at));
+            std::memcpy(dst + i * eff_stride, src + at, len);
+            if (len < eff_stride) std::memset(dst + i * eff_stride + len, 0, static_cast<size_t>(eff_stride) - len);
+        }
+        ++g_vb_realign_stride_hits;
+    }
+    g_vb_realign_bytes += out_bytes;
+    log_vb_realign_layout(vb.addr, want_stride, eff_stride, binding, need, br_off);
+
+    const uint32_t slot = (g_vb_realign_cache_n < kVbRealignCacheSlots) ? g_vb_realign_cache_n++ : (g_vb_realign_cache_next++ % kVbRealignCacheSlots);
+    g_vb_realign_cache[slot] = {vb.addr, bytes, want_stride, eff_stride, out_bytes, u};
+    *out_buf = u.buffer;
+    *out_off = u.offset;
+    *out_size = out_bytes;
+    *out_stride = eff_stride;
+    return true;
+}
 // Occlusion counter (NVN_COUNTER_TYPE_SAMPLES_PASSED): ResetCounter starts a Vulkan occlusion query outside any pass; it stays active across
 // the passes that follow (the console counts continuously); ReportCounter ends it and copies its 64-bit result into the report.
 constexpr uint32_t kOccSlots = 4096;
@@ -4055,10 +4213,19 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
         key.color_format[i] = P.color_fmt[i];
         key.blend_enable[i] = (S.color.blend_enable_mask >> i) & 1;
         const BlendInfo& b = S.blend[i];
-        key.blend_src_rgb[i] = b.src_rgb ? vk_blend_factor(b.src_rgb) : VK_BLEND_FACTOR_ONE;
-        key.blend_dst_rgb[i] = b.dst_rgb ? vk_blend_factor(b.dst_rgb) : VK_BLEND_FACTOR_ZERO;
-        key.blend_src_a[i] = b.src_a ? vk_blend_factor(b.src_a) : VK_BLEND_FACTOR_ONE;
-        key.blend_dst_a[i] = b.dst_a ? vk_blend_factor(b.dst_a) : VK_BLEND_FACTOR_ZERO;
+        // Three-channel targets (RGBX*, R11G11B10F, RGB565) have no destination alpha: NVN/OpenGL defines DST_ALPHA = 1.0
+        // and ONE_MINUS_DST_ALPHA = 0.0, whereas Vulkan's 4-channel backing format (RGBA*) would read the unused 4th channel.
+        const bool no_dst_alpha = (i < S.ncolor && S.color_tex[i] && S.color_tex[i]->fmt && S.color_tex[i]->fmt->channels == 3);
+        auto map_blend = [&](VkBlendFactor f) -> VkBlendFactor {
+            if (!no_dst_alpha) return f;
+            if (f == VK_BLEND_FACTOR_DST_ALPHA) return VK_BLEND_FACTOR_ONE;
+            if (f == VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA) return VK_BLEND_FACTOR_ZERO;
+            return f;
+        };
+        key.blend_src_rgb[i] = map_blend(b.src_rgb ? vk_blend_factor(b.src_rgb) : VK_BLEND_FACTOR_ONE);
+        key.blend_dst_rgb[i] = map_blend(b.dst_rgb ? vk_blend_factor(b.dst_rgb) : VK_BLEND_FACTOR_ZERO);
+        key.blend_src_a[i] = map_blend(b.src_a ? vk_blend_factor(b.src_a) : VK_BLEND_FACTOR_ONE);
+        key.blend_dst_a[i] = map_blend(b.dst_a ? vk_blend_factor(b.dst_a) : VK_BLEND_FACTOR_ZERO);
         key.blend_op_rgb[i] = b.eq_rgb ? vk_blend_op(b.eq_rgb) : VK_BLEND_OP_ADD;
         key.blend_op_a[i] = b.eq_a ? vk_blend_op(b.eq_a) : VK_BLEND_OP_ADD;
         key.write_mask[i] = S.chmask.mask[i] & 0xf;
@@ -5265,11 +5432,16 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         g_key_attr_count = key.attr_count;
         g_key_dummy_binding = key.dummy_binding;
         g_key_inst_mask = 0;
+        for (uint8_t& a : g_key_bind_align) a = 1;
         for (uint32_t i = 0; i < key.attr_count; ++i) {
             const uint8_t b = key.attr[i].binding;
             g_key_binding[i] = b;
-            if (b < 16 && key.binding_instance[b] && !(g_key_dummy_binding && b == static_cast<uint8_t>(g_key_dummy_binding - 1)))
-                g_key_inst_mask |= 1u << b;
+            if (b < 16) {
+                const uint8_t c = static_cast<uint8_t>(vb_format_align(static_cast<VkFormat>(key.attr[i].format)));
+                if (c > g_key_bind_align[b]) g_key_bind_align[b] = c;
+                if (key.binding_instance[b] && !(g_key_dummy_binding && b == static_cast<uint8_t>(g_key_dummy_binding - 1)))
+                    g_key_inst_mask |= 1u << b;
+            }
         }
     }
     if (!g_pipe) return false;
@@ -5597,14 +5769,30 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
             } else {
                 const GState::Bind& vb = S.vtx[binding];
                 const VkDeviceSize want_stride = static_cast<VkDeviceSize>(S.stream[binding].stride);
-                if (!((vb_dirty_mask >> binding) & 1u) && cur.valid && cur.nvn_addr == vb.addr && cur.nvn_size == vb.size && cur.stride == want_stride)
+                const int realign = vb_realign_mode();
+                const uint32_t need = (realign > 0) ? g_key_bind_align[binding] : 1u;
+                const VkDeviceSize align_to = std::max<VkDeviceSize>(4, need);
+                const VkDeviceSize eff_stride = (realign >= 2 && need > 1 && want_stride > 0 && (want_stride % need) != 0)
+                                                    ? ((want_stride + align_to - 1) & ~(align_to - 1))
+                                                    : want_stride;
+                if (!((vb_dirty_mask >> binding) & 1u) && cur.valid && cur.nvn_addr == vb.addr && cur.nvn_size == vb.size &&
+                    cur.stride == eff_stride && (need <= 1 || (cur.off % need) == 0))
                     continue;
                 BufRef br = vb.addr ? resolve_read(vb.addr, vb.size, S.stream[binding].divisor > 0 ? kReadVertexInst : kReadVertex) : BufRef{dummy_buffer(), 0, 65536, false, true};
-                vbuf[binding] = br.buffer;
-                voff[binding] = br.offset;
-                vsize[binding] = vb.size ? std::min<VkDeviceSize>(vb.size, br.avail) : br.avail;
-                vstride[binding] = want_stride;
-                if (br.snapped || !vb.addr) g_vb_safe_mask |= 1u << binding;
+                VkBuffer bind_buf = br.buffer;
+                VkDeviceSize bind_off = br.offset;
+                VkDeviceSize bind_size = vb.size ? std::min<VkDeviceSize>(vb.size, br.avail) : br.avail;
+                VkDeviceSize bind_stride = want_stride;
+                bool safe = br.snapped || !vb.addr;
+                if (realign > 0 && vb.addr && need > 1 &&
+                    vb_realign_stream(binding, vb, br.offset, br.avail, want_stride, need, realign, &bind_buf, &bind_off, &bind_size, &bind_stride)) {
+                    safe = true;
+                }
+                vbuf[binding] = bind_buf;
+                voff[binding] = bind_off;
+                vsize[binding] = bind_size;
+                vstride[binding] = bind_stride;
+                if (safe) g_vb_safe_mask |= 1u << binding;
                 else g_vb_safe_mask &= ~(1u << binding);
                 if (!cur.valid || cur.buf != vbuf[binding] || cur.off != voff[binding] || cur.size != vsize[binding] || cur.stride != vstride[binding]) {
                     cur = {vbuf[binding], voff[binding], vsize[binding], vstride[binding], vb.addr, vb.size, true};
@@ -7191,7 +7379,7 @@ void do_clear_color(const P_ClearColor& p) {
         // vkCmdClearAttachments ignores the colour write mask: a masked clear is a draw with that mask
         if (!g_mask_ready) { g_mask_ok = g_mask.init(device()); g_mask_ready = true; }
         const VkClearRect cr = full_rect();
-        if (g_mask_ok && g_mask.record(F->cb, P.color_fmt[p.target], P.ncolor, p.target, p.mask, p.kind, p.value, cr.rect, P.samples)) {
+        if (g_mask_ok && g_mask.record(F->cb, P.color_fmt, P.ncolor, P.depth_fmt, P.has_stencil, p.target, p.mask, p.kind, p.value, cr.rect, P.samples)) {
             static bool noted = false;
             if (!noted) { noted = true; NXLOG_I("nvn.replay", "replay: ClearColor with a partial channel mask (first): rt%u mask %x, drawn with that colour write mask", p.target, p.mask); }
             counters().clears.fetch_add(1, std::memory_order_relaxed);
@@ -8547,6 +8735,7 @@ void replay_begin_submit(Frame& f) {
     rs_report();
     F = &f;
     tsr_cache_clear();
+    vb_realign_cache_clear();
     tex_poll_cpu_writes();
     if (extras::LowLatency* ll = extras::lowlat()) ll->submit_begin();     // RENDERSUBMIT_START of the frame (S14)
     if (g_trace_frame == -2) {
@@ -8950,6 +9139,13 @@ void replay_shutdown() {
     g_shadows.clear();
     g_set_cache.clear();
     tsr_cache_clear();
+    vb_realign_cache_clear();
+    if (g_vb_realign_off_hits || g_vb_realign_stride_hits || g_vb_realign_cache_hits) {
+        NXLOG_I(kTag, "vb_realign summary: offset_copies=%llu stride_repacks=%llu cache_hits=%llu copied=%llu KiB",
+                static_cast<unsigned long long>(g_vb_realign_off_hits), static_cast<unsigned long long>(g_vb_realign_stride_hits),
+                static_cast<unsigned long long>(g_vb_realign_cache_hits), static_cast<unsigned long long>(g_vb_realign_bytes >> 10));
+        g_vb_realign_off_hits = g_vb_realign_stride_hits = g_vb_realign_cache_hits = g_vb_realign_bytes = 0;
+    }
     g_fb_use.clear();
     g_fb_valid.clear();
     g_fb_clone.clear();
