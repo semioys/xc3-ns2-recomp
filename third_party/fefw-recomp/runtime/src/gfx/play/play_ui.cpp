@@ -1212,6 +1212,22 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
                           &g3d.sharpness, 0.0, 1.0, 0.05, "%.2f", false, true)) {
             mark(p);
         }
+        {   // [dlss] frame_gen: hooks the swapchain at start-up, so it saves to nxrt.ini and takes effect on restart
+            static constexpr const char* kFgKeys[] = {"0", "fsr3", "dlss"};
+            static constexpr const char* kFgZh[] = {"关闭", "FSR 3 (AMD / 全显卡)", "DLSS (RTX 40+)"};
+            static constexpr const char* kFgEn[] = {"Off", "FSR 3 (AMD / All GPUs)", "DLSS (RTX 40+)"};
+            int fgi = 0;
+            for (int i = 0; i < 3; ++i)
+                if (g3d.frame_gen == kFgKeys[i]) fgi = i;
+            if (card_choice("dlss_fg", "帧生成 (Frame Generation)", "Frame Generation",
+                            "通过插帧将显示帧率翻倍（自动启用无 HUD 捕获以保持界面清晰）。FSR 3 需 upscalers/fsr3/amd_fidelityfx_vk.dll；DLSS 需 RTX 40+ 及 Streamline 文件。建议关闭垂直同步。重启后生效。",
+                            "Doubles displayed frame rate via optical-flow frame interpolation (HUD-less capture is enabled automatically so UI stays sharp). "
+                            "FSR 3 needs upscalers/fsr3/amd_fidelityfx_vk.dll; DLSS needs an RTX 40+ GPU and Streamline DLLs. Keep VSync off. Takes effect after a restart.",
+                            &fgi, kFgZh, kFgEn, 3, true)) {
+                g3d.frame_gen = kFgKeys[fgi];
+                mark(p);
+            }
+        }
     }
 
     card_group("画面色调 (拖动实时生效)", "Colour Grading (Live)");

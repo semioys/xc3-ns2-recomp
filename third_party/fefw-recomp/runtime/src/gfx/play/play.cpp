@@ -419,6 +419,13 @@ Game3dSettings hydrate_game3d_from_config() {
     if (up != "dlss" && up != "fsr3" && up != "taau" && up != "bilinear") up = up == "fsr" ? "fsr3" : "taau";
     r.upscaler = up;
     r.dlss_preset = extras::dlss_preset_current();
+    {
+        std::string fg = config_get_str("dlss", "frame_gen", "0");
+        for (char& c : fg) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (fg == "3" || fg == "fsr3" || fg == "fsr") r.frame_gen = "fsr3";
+        else if (fg == "1" || fg == "dlss" || fg == "dlssg" || fg == "on") r.frame_gen = "dlss";
+        else r.frame_gen = "0";
+    }
 
     std::string fv = config_get_str("upscale", "fsr_version", "3.1");
     if (fv.rfind("4", 0) == 0) fv = "4.1";
@@ -462,6 +469,11 @@ void apply_game3d_settings(const Game3dSettings& old_g, const Game3dSettings& g3
         extras::set_dlss_preset_live(g3d.dlss_preset.c_str());
         std::string err;
         if (!config_write("dlss", "preset", g3d.dlss_preset, &err)) NXLOG_W(kTag, "cannot persist [dlss] preset to nxrt.ini: %s", err.c_str());
+    }
+    if (g3d.frame_gen != old_g.frame_gen) {   // [dlss] frame_gen: hooks swapchain at start-up, so it takes effect on restart
+        std::string err;
+        if (!config_write("dlss", "frame_gen", g3d.frame_gen, &err)) NXLOG_W(kTag, "cannot persist [dlss] frame_gen to nxrt.ini: %s", err.c_str());
+        else NXLOG_I(kTag, "frame_gen -> %s saved to nxrt.ini (takes effect on restart)", g3d.frame_gen.c_str());
     }
     if (g3d.capture != old_g.capture) {   // [nvn] mirror_capture: decided at start-up (the copies, the frame lead), so it waits for a restart
         std::string err;
