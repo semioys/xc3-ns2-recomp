@@ -2126,7 +2126,11 @@ GAME_ENV = {
     "XC3_301_AUDIO": "1",
     "NXRT_PROCESS_SYSTEM_RESOURCE_SIZE": "0x6000000",
     "NXRT_TITLE_DISPLAY_VERSION": "3.0.0",
-    "NXRT_SYSTEM_LANGUAGE": "en-US",
+    # NXRT_SYSTEM_LANGUAGE is deliberately not here: an env value wins over [system] language in nxrt.ini, the launcher's
+    # pick ([tweaks] language in controls.ini) and the Windows display language, so a pin rewritten on every setup put
+    # every player back on English and broke mods that need another language (Unburger reads bdat/ub in place of bdat/jp,
+    # issue #1). The launcher still hands nxrt.ini's [system] language over as the env value; the headless prefill pins
+    # its own (PREFILL_LANGUAGE) so the run stays the same on every machine.
     "NXRT_IPC_STUB_RESULT": "0",
     "NXRT_MEMORY_LIMIT_GB": "24",
     "NXRT_XC3_FPS": "60",
@@ -2151,6 +2155,11 @@ GAME_ENV = {
     # NXRT_UPSCALE_RENDER_QUALITY is deliberately not here: an env value wins over nxrt.ini, so a pin would make the render
     # quality of the F1 menu and of [upscale] render_quality do nothing. Small GPUs choose Quality in F1 (see README).
 }
+
+
+# The language of the headless prefill. launch.env no longer pins one (see GAME_ENV), and the prefill should not follow
+# whatever the machine running setup is set to; a caller's own NXRT_SYSTEM_LANGUAGE still wins.
+PREFILL_LANGUAGE = "en-US"
 
 
 def launch_env(install):
@@ -2534,6 +2543,7 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=120, jobs=0):
     r.log("  prefill: the game runs headless for up to %d s to name the blocks no file contains" % seconds)
     full = os.environ.copy()
     full.update(launch_env(install))
+    full.setdefault("NXRT_SYSTEM_LANGUAGE", PREFILL_LANGUAGE)
     full.update(env)
     # The runtime writes its own log file; stderr carries what cannot reach it, which is exactly the fatal line a
     # start-up failure prints (die(): "module file not found: <exefs>\\rtld"). It used to go to DEVNULL, so a crash
