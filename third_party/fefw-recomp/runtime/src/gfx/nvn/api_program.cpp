@@ -9,6 +9,8 @@
 // (layout/defaults checked, no code copied). nvnProgramSetShadersExt(NVNprogram*, int count, entries): 0x18-byte entries whose first
 // two words are NVNshaderData's {data, control}; the third word is not used here. Stride from ACNH 3.0.3 main+0x24d9a8 (the caller
 // fills the array with `mov w24, #0x18`), as ACNHRecomp (MIT) found. nvnProgramSetSubroutineLinkage is accepted and ignored: the back end has no subroutine support.
+#include <windows.h>
+
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -17,6 +19,8 @@
 #include <set>
 #include <cstring>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 #include "nvn_core.h"
 #include "nvn_gpu.h"
@@ -127,10 +131,104 @@ void report_missing(const uint8_t* code, const uint8_t* control) {
     }
 }
 
+// [nvn] live_translate (nvn_live_translate.cpp): programs left unlinked because a block had no translation, with what SetShaders was given,
+// so the translator thread can link them once the blocks are in the cache. The code address is kept (the game keeps a program's code in
+// its pool while the program lives); the control sections are copied (the game may free them after SetShaders, as NVN allows). A program
+// leaves the list when it is linked, set again, re-initialised or finalised. g_wait_mu is held while a waiting program is linked, so
+// SetShaders and Finalize (which take it first) never race the translator thread over the program's fields.
+struct WaitingStage {
+    uint64_t code = 0;
+    std::string control;
+    std::string hash;   // the block's hash when SetShaders saw it: the code is hashed again before the program is linked
+};
+std::mutex g_wait_mu;
+std::unordered_map<Program*, std::vector<WaitingStage>> g_waiting;
+
+void unwait(Program* p) {
+    std::lock_guard<std::mutex> lk(g_wait_mu);
+    g_waiting.erase(p);
+}
+
+// Copies guest memory under SEH: the game may have unmapped the pool of a program it dropped without finalising it.
+bool copy_guarded(const uint8_t* src, size_t n, uint8_t* dst) {
+    __try {
+        std::memcpy(dst, src, n);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// The block's current hash, or "" when its memory cannot be read.
+std::string current_hash(const WaitingStage& w) {
+    const ShaderControl c = read_control(reinterpret_cast<const uint8_t*>(w.control.data()));
+    if (!c.valid || c.code_size == 0 || c.code_size > kMaxLogHashBytes) return {};
+    std::vector<uint8_t> copy(c.code_size);
+    if (!copy_guarded(host_ptr(w.code), copy.size(), copy.data())) return {};
+    return shader_hash(copy.data(), c.code_size);
+}
+
+// The translator thread, after it installed `installed`: links every waiting program whose blocks are all in the cache now. A program whose
+// code no longer hashes as it did at SetShaders (the game reused the memory of a program it dropped without finalising it) is dropped from
+// the list: linking it would give it whatever shader now lies there.
+size_t relink_waiting(const std::vector<std::string>& installed) {
+    (void)installed;   // a waiting program may lack several blocks: each is simply tried again (a lookup of a known miss is a hash and a map probe)
+    std::lock_guard<std::mutex> lk(g_wait_mu);
+    size_t linked = 0;
+    static size_t stale_total = 0;
+    size_t stale = 0;
+    for (auto it = g_waiting.begin(); it != g_waiting.end();) {
+        Program* p = it->first;
+        const ShaderInfo* stage[6] = {};
+        bool ok = true, gone = false;
+        for (const WaitingStage& w : it->second) {
+            if (current_hash(w) != w.hash) {
+                gone = true;
+                break;
+            }
+            const ShaderInfo* si = shader_cache().find(host_ptr(w.code), reinterpret_cast<const uint8_t*>(w.control.data()));
+            const int st = si ? nvn_stage_of(si->stage) : -1;
+            if (st < 0) {
+                ok = false;
+                break;
+            }
+            stage[st] = si;
+        }
+        if (gone) {
+            ++stale;
+            it = g_waiting.erase(it);
+            continue;
+        }
+        if (!ok) {
+            ++it;
+            continue;
+        }
+        // The replay reads a bound program's stages when it replays the bind, and skips a draw without a vertex shader: the vertex stage
+        // goes in last, so a bind replayed meanwhile sees the old program (no vertex stage) or the whole new one.
+        for (int s = 5; s >= 0; --s) {
+            p->code_hash[s] = stage[s] ? parse_hash(stage[s]->hash) : 0;
+            std::atomic_thread_fence(std::memory_order_release);
+            p->stage[s] = stage[s];
+        }
+        p->missing[0] = 0;
+        ++p->serial;
+        p->gpl_bound.store(0, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        p->linked = true;
+        if (gpu::active()) gpu::prewarm_program_shaders(p->stage);
+        ++linked;
+        it = g_waiting.erase(it);
+    }
+    stale_total += stale;
+    if (stale) NXLOG_I("nvn", "live_translate: %zu waiting programs dropped: their code changed since SetShaders (%zu this run); %zu still waiting", stale, stale_total, g_waiting.size());
+    return linked;
+}
+
 NVNboolean nvnProgramInitialize(NVNprogram* program, NVNdevice* device) {
     (void)device;   // the program needs no device state of its own
     if (!program) return 0;
     const bool was_live = host_of<Program>(program) != nullptr;   // initialised over a live program: replaced, not added
+    if (was_live) unwait(host_of<Program>(program));
     bind_guest(program, new Program());
     if (!was_live) g_programs.add(1);
     return 1;
@@ -138,6 +236,7 @@ NVNboolean nvnProgramInitialize(NVNprogram* program, NVNdevice* device) {
 
 void nvnProgramFinalize(NVNprogram* program) {
     if (!host_of<Program>(program)) return;
+    unwait(host_of<Program>(program));
     g_programs.sub(1);
     unbind_guest(program);
 }
@@ -149,6 +248,7 @@ void nvnProgramSetDebugLabel(NVNprogram* program, const char* label) {
 NVNboolean nvnProgramSetShaders(NVNprogram* program, int count, const NVNshaderData* shaders) {
     Program* p = host_of<Program>(program);
     if (!p) return 0;
+    unwait(p);   // before the fields change: the translator thread may be linking this program right now
     for (int s = 0; s < 6; ++s) {
         p->stage[s] = nullptr;
         p->code_hash[s] = 0;
@@ -159,6 +259,10 @@ NVNboolean nvnProgramSetShaders(NVNprogram* program, int count, const NVNshaderD
     p->gpl_bound.store(0, std::memory_order_relaxed);
     if (count > 0 && !shaders) return 0;
 
+    if (live_translate::enabled()) {
+        static std::once_flag once;
+        std::call_once(once, [] { live_translate::set_listener(relink_waiting); });
+    }
     bool all_found = true;
     bool addresses_ok = true;     // every stage had a code and a control address (the block is just not in the cache)
     for (int k = 0; k < count; ++k) {
@@ -188,6 +292,17 @@ NVNboolean nvnProgramSetShaders(NVNprogram* program, int count, const NVNshaderD
     }
     p->linked = all_found;
     if (all_found && gpu::active()) gpu::prewarm_program_shaders(p->stage);
+    if (!all_found && addresses_ok && count <= 6 && live_translate::enabled()) {   // linked later by relink_waiting, if every block gets translated
+        std::vector<WaitingStage> w(static_cast<size_t>(count));
+        for (int k = 0; k < count; ++k) {
+            const auto* control = static_cast<const uint8_t*>(shaders[k].control);
+            w[k].code = shaders[k].data;
+            w[k].control.assign(reinterpret_cast<const char*>(control), control_bytes(control));
+            w[k].hash = missing_key(host_ptr(shaders[k].data), control);
+        }
+        std::lock_guard<std::mutex> lk(g_wait_mu);
+        g_waiting[p] = std::move(w);
+    }
     // A block missing from the shader cache leaves the program unlinked (its draws are skipped). The call still reports success: the game treats a
     // failed SetShaders as "shader not built" and rebuilds it (programs, buffer allocations out of its pool allocator) on every bind, which costs
     // milliseconds per attempt under the allocator's lock and grows without bound (S18). [nvn] accept_unlinked = 0 restores the old return value.

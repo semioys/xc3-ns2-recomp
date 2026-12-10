@@ -2491,7 +2491,15 @@ def translate_played_blocks(r, repo, install, py, harness, spirv, jobs=0):
     if not tool.is_file() or not harness.is_file() or not (folder / "manifest.tsv").is_file():
         r.log("  %d shader block(s) recorded while playing; the translator is not here, they stay for the next Set up" % len(blocks))
         return len(blocks)
-    r.log("  %d shader block(s) recorded while playing; translating them into the cache" % len(blocks))
+    # [nvn] live_translate already translates these during play; a block it installed has its .spv in the cache. Only the
+    # rest needs the translator (build_cache exits 5, "not one shader came out", when every block was already there).
+    done_live = sum(1 for b in blocks if (spirv / (b.name[len("code_"):-len(".bin")] + ".spv")).is_file())
+    if done_live == len(blocks):
+        r.log("  %d shader block(s) recorded while playing were already translated during play" % len(blocks))
+        shutil.rmtree(folder, ignore_errors=True)
+        return len(blocks)
+    r.log("  %d shader block(s) recorded while playing (%d already translated during play); translating them into the cache"
+          % (len(blocks), done_live))
     before = len(list(spirv.glob("*.spv")))
     n = jobs if jobs > 0 else max(2, (os.cpu_count() or 4) - 1)
     rc = r.run([str(py), str(tool), "--blocks", str(folder), "--cache", str(spirv), "--harness", str(harness), "--jobs", str(n)],

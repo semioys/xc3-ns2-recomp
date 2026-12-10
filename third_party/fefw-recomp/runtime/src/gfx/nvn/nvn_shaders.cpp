@@ -144,6 +144,29 @@ ShaderControl read_control(const uint8_t* control) {
     return c;
 }
 
+uint32_t control_bytes(const uint8_t* control) {
+    const ShaderControl c = read_control(control);
+    return c.nvn2 ? std::max<uint32_t>(0xd8, rd32(control + 0x30)) : 0x880;
+}
+
+// The shader corpus manifest (spirv_harness --batch): its header, and the row of one block whose files are code_<hash>.bin and
+// ctrl_<hash>.bin. The stage is the word at control +0x714 (0 vertex, 1 fragment, 2 geometry, 5 compute), NVN2's from the control section.
+const char kBlockManifestHeader[] =
+    "id\tstage\tcode_off\tcode_size\tctrl_off\tctrl_size\tprogram_start\tprogram_bytes\tconst_off\tconst_size\tcode_sha1_16\tcode_file\tctrl_file\n";
+
+std::string block_manifest_row(const std::string& hash, const uint8_t* control, uint32_t code_size) {
+    const ShaderControl c = read_control(control);
+    uint32_t stage_word = 0;
+    if (c.nvn2) stage_word = static_cast<uint32_t>(c.stage);
+    else std::memcpy(&stage_word, control + 0x714, 4);
+    const char* stage = stage_word == 0 ? "vertex" : stage_word == 1 ? "fragment" : stage_word == 2 ? "geometry" : stage_word == 3 ? "tess_control"
+                      : stage_word == 4 ? "tess_eval" : stage_word == 5 ? "compute" : "unknown";
+    char row[512];
+    std::snprintf(row, sizeof row, "run_%s\t%s\t0x0\t0x%x\t0x0\t0x%x\t0x%x\t0x%x\t0x%x\t0x%x\t%s\tcode_%s.bin\tctrl_%s.bin\n", hash.c_str(), stage, code_size,
+                  control_bytes(control), c.program_start, c.program_size, c.const_offset, c.const_size, hash.c_str(), hash.c_str(), hash.c_str());
+    return row;
+}
+
 // ---- support buffer -------------------------------------------------------------------------------------------------
 
 SupportBuffer support_buffer_defaults() {
@@ -1532,13 +1555,7 @@ void dump_missing_block(const std::string& hash, const uint8_t* code, const uint
     if (!done.insert(hash).second) return;
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    const ShaderControl c = read_control(control);
-    const uint32_t kCtrlBytes = c.nvn2 ? std::max<uint32_t>(0xd8, rd32(control + 0x30)) : 0x880;
-    uint32_t stage_word = 0;
-    if (c.nvn2) stage_word = static_cast<uint32_t>(c.stage);
-    else std::memcpy(&stage_word, control + 0x714, 4);
-    const char* stage = stage_word == 0 ? "vertex" : stage_word == 1 ? "fragment" : stage_word == 2 ? "geometry" : stage_word == 3 ? "tess_control"
-                      : stage_word == 4 ? "tess_eval" : stage_word == 5 ? "compute" : "unknown";
+    const uint32_t kCtrlBytes = control_bytes(control);
     {
         std::ofstream f(dir + "/code_" + hash + ".bin", std::ios::binary | std::ios::trunc);
         f.write(reinterpret_cast<const char*>(code), code_size);
@@ -1550,11 +1567,8 @@ void dump_missing_block(const std::string& hash, const uint8_t* code, const uint
     const std::string manifest = dir + "/manifest.tsv";
     const bool fresh = !std::filesystem::exists(manifest, ec);
     std::ofstream m(manifest, std::ios::app);
-    if (fresh) m << "id\tstage\tcode_off\tcode_size\tctrl_off\tctrl_size\tprogram_start\tprogram_bytes\tconst_off\tconst_size\tcode_sha1_16\tcode_file\tctrl_file\n";
-    char row[512];
-    std::snprintf(row, sizeof row, "run_%s\t%s\t0x0\t0x%x\t0x0\t0x%x\t0x%x\t0x%x\t0x%x\t0x%x\t%s\tcode_%s.bin\tctrl_%s.bin\n", hash.c_str(), stage, code_size,
-                  kCtrlBytes, c.program_start, c.program_size, c.const_offset, c.const_size, hash.c_str(), hash.c_str(), hash.c_str());
-    m << row;
+    if (fresh) m << kBlockManifestHeader;
+    m << block_manifest_row(hash, control, code_size);
 }
 }  // namespace
 
@@ -1585,6 +1599,7 @@ const ShaderInfo* ShaderCache::load(const std::string& hash, const uint8_t* code
         std::string bytes;
         if (!read_spv(hash, bytes) || bytes.empty() || bytes.size() % 4) {
             dump_missing_block(hash, code, control, code_size);
+            live_translate::request(hash, code, code_size, control);   // [nvn] live_translate: translated in the background, then linked
             return miss("no usable " + dir_ + "/" + hash + ".spv");
         }
         words.resize(bytes.size() / 4);
@@ -1788,6 +1803,69 @@ void ShaderCache::release_stub_spirv(const ShaderInfo* s) {
     auto it = stubs_.find(s->hash);
     if (it == stubs_.end() || it->second.get() != s) return;
     std::vector<uint32_t>().swap(it->second->spirv);
+}
+
+std::string ShaderCache::results_header() const {
+    std::lock_guard lk(lock_);
+    if (!open_) return {};
+    std::string h = results_.substr(0, results_.find('\n'));
+    if (!h.empty() && h.back() == '\r') h.pop_back();
+    return h;
+}
+
+bool ShaderCache::install(const std::string& hash, const std::string& spv, const std::string& row) {
+    if (!is_open() || hash.empty() || spv.empty() || row.empty() || row.find('\n') != std::string::npos) return false;
+    {
+        std::lock_guard lk(lock_);
+        if (lines_.count(hash)) {   // translated meanwhile (another run of the launcher's fill): only the miss is forgotten below
+            if (auto it = by_hash_.find(hash); it != by_hash_.end() && !it->second) by_hash_.erase(it), missing_ -= std::min<size_t>(missing_, 1);
+            if (auto it = stubs_.find(hash); it != stubs_.end() && !it->second) stubs_.erase(it);
+            return true;
+        }
+    }
+    // The .spv first, through a temporary name, then the results.tsv line: a run that ends in between leaves a .spv without a line, which
+    // nothing reads (the launcher's fill translates the block again), never a line without its .spv.
+    const std::string path = dir_ + "/" + hash + ".spv", tmp = path + ".live";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        f.write(spv.data(), static_cast<std::streamsize>(spv.size()));
+        if (!f) {
+            NXLOG_W("nvn", "live_translate: cannot write %s", tmp.c_str());
+            return false;
+        }
+    }
+    if (!MoveFileExW(widen(tmp).c_str(), widen(path).c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        NXLOG_W("nvn", "live_translate: cannot move %s into place (error %lu)", tmp.c_str(), static_cast<unsigned long>(GetLastError()));
+        DeleteFileW(widen(tmp).c_str());
+        return false;
+    }
+    {
+        static std::mutex io;   // appends from one thread at a time
+        std::lock_guard lk(io);
+        const std::string results = dir_ + "/results.tsv";
+        bool newline = true;    // the file ends with a line break (or the append starts one)
+        if (std::ifstream in{results, std::ios::binary | std::ios::ate}; in && in.tellg() > 0) {
+            in.seekg(-1, std::ios::end);
+            newline = in.get() == '\n';
+        }
+        std::ofstream f(results, std::ios::binary | std::ios::app);
+        if (!newline) f << '\n';
+        f << row << '\n';
+        if (!f) {
+            NXLOG_W("nvn", "live_translate: cannot append to %s (the shader works for this run only)", results.c_str());
+        }
+    }
+    std::lock_guard lk(lock_);
+    if (!lines_.count(hash)) {
+        if (!results_.empty() && results_.back() != '\n') results_ += '\n';
+        const size_t pos = results_.size();
+        results_ += row;
+        results_ += '\n';
+        lines_.emplace(hash, std::make_pair(pos, row.size()));
+    }
+    if (auto it = by_hash_.find(hash); it != by_hash_.end() && !it->second) by_hash_.erase(it), missing_ -= std::min<size_t>(missing_, 1);
+    if (auto it = stubs_.find(hash); it != stubs_.end() && !it->second) stubs_.erase(it);
+    return true;
 }
 
 const ShaderInfo* ShaderCache::find_by_hash(const std::string& hash) {

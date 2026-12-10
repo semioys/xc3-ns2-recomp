@@ -73,6 +73,12 @@ struct ShaderControl {
 };
 
 ShaderControl read_control(const uint8_t* control);
+// The bytes of a control section the translator reads (NVN2: the size word at +0x30, at least 0xd8; NVN: 0x880).
+uint32_t control_bytes(const uint8_t* control);
+// The shader corpus manifest (spirv_harness --batch, [nvn] dump_missing): its header line and the row of one block, whose files are
+// code_<hash>.bin and ctrl_<hash>.bin beside it. Both end with a line break.
+extern const char kBlockManifestHeader[];
+std::string block_manifest_row(const std::string& hash, const uint8_t* control, uint32_t code_size);
 
 // ---- SPIR-V reflection ----------------------------------------------------------------------------------------------
 
@@ -325,6 +331,12 @@ public:
     // load_stub. Null if the hash has no usable .spv. Any thread.
     const ShaderInfo* load_stub(const std::string& hash);
     void release_stub_spirv(const ShaderInfo* s);   // frees the words; the caller guarantees nobody is using them (single threaded point)
+    // [nvn] live_translate (nvn_live_translate.cpp): a translation made while the game runs. Writes <hash>.spv (`spv`, the SPIR-V
+    // file's bytes), appends `row` to results.tsv on disk and in memory, and forgets the miss of `hash` (find() and load_stub() load it
+    // from now on). `row` is in the column order of this cache's results.tsv header. False (logged) when nothing could be written; a
+    // hash the cache already knows is not added twice. Any thread; no lock held while it writes the files.
+    bool install(const std::string& hash, const std::string& spv, const std::string& row);
+    std::string results_header() const;   // the first line of results.tsv, empty when the cache is not open
     size_t loaded() const;   // ShaderInfos built so far
     size_t missing() const;  // hashes asked for that have no usable .spv (or do not reflect)
     bool is_open() const;
@@ -401,6 +413,17 @@ private:
     std::unordered_map<std::string, std::unique_ptr<ShaderInfo>> stubs_;   // load_stub (see there); null: no usable .spv
     size_t loaded_ = 0, missing_ = 0;
 };
+
+// [nvn] live_translate (nvn_live_translate.cpp): a shader block the cache has no translation for is translated by spirv_harness on a
+// background thread while the game runs, installed in the cache (ShaderCache::install) and the programs left unlinked for it are
+// linked again (the listener, api_program.cpp).
+namespace live_translate {
+bool enabled();   // the key is on and a translator was found (read once, logged once)
+// Queues the block (`control` points at control_bytes(control) bytes; both are copied). Once per hash per run; any thread.
+void request(const std::string& hash, const uint8_t* code, uint32_t code_size, const uint8_t* control);
+// Called on the translator thread after a batch was installed, with the hashes it installed; returns the programs it linked.
+void set_listener(size_t (*fn)(const std::vector<std::string>& installed));
+}  // namespace live_translate
 
 // The process-wide cache. Opens itself on first use from config [nvn] shader_cache (environment NXRT_NVN_SHADER_CACHE);
 // if that is empty, the first of ./shader_cache/spirv and <executable folder>/shader_cache/spirv that has a
