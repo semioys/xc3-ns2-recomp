@@ -3,6 +3,7 @@
 #
 #   pwsh tools\fork\release.ps1 -Version 0.0.4                 # everything
 #   pwsh tools\fork\release.ps1 -Version 0.0.4 -NoPublish      # build the zip only, no tag/push/release
+#   pwsh tools\fork\release.ps1 -Version 0.0.4 -Note '**Fixed:** ...', '...'   # extra lines on top of the notes
 #
 # Run tools\fork\sync_upstream.py first. Needs the toolchain from $env:XC3_ENV (default D:\Games\xc3-env.local.ps1)
 # and third_party\nxrecomp in place (see docs\BUILD.md; the pinned tarball is gone upstream, it was rebuilt from the
@@ -11,6 +12,7 @@ param(
     [Parameter(Mandatory = $true)][string]$Version,
     [string]$Dist = 'D:\Games\dist',
     [string]$Repo = 'semioys/xc3-ns2-recomp',
+    [string[]]$Note = @(),    # markdown lines put first in the notes (fixes, reverts: what the merge list does not show)
     [switch]$NoPublish
 )
 $ErrorActionPreference = 'Stop'
@@ -45,8 +47,10 @@ $s = [regex]::Replace($s, '(name = "xc3-launcher"\r?\nversion = )"[^"]+"', "`$1`
 # release notes: the PRs merged since the last tag
 $merged = git log "$prev..HEAD" --merges --format='%s' | Where-Object { $_ -match '^Merge upstream PR #(\d+)' } |
     ForEach-Object { '- ' + ($_ -replace '^Merge upstream PR ', '') } | Sort-Object -Unique
-if (-not $merged) { $merged = @('- (no new upstream PRs; upstream main changes only)') }
-$section = "## $Version (community build)`n`nUpstream main plus open upstream pull requests, merged as submitted:`n`n" + ($merged -join "`n") + "`n`n"
+if (-not $merged) { $merged = @('- (no new upstream PRs since ' + $prev + ')') }
+$noteText = if ($Note) { ($Note | ForEach-Object { "- $_" }) -join "`n" } else { '' }
+$section = "## $Version (community build)`n`n" + $(if ($noteText) { "$noteText`n`n" } else { '' }) +
+    "Upstream pull requests merged since $prev (as submitted):`n`n" + ($merged -join "`n") + "`n`n"
 $rn = Join-Path $root 'docs\RELEASE-NOTES.md'
 $s = Get-Content $rn -Raw
 $s = [regex]::new('(?m)^## ').Replace($s, $section + '## ', 1)
@@ -124,7 +128,7 @@ SHA-256: ``$sha``
 
     Get-FileHash .\XC3-package-dist-$Version.zip -Algorithm SHA256
 
-## Merged upstream PRs since $prev
+$(if ($noteText) { "## Changes`n`n$noteText`n`n" })## Merged upstream PRs since $prev
 
 $($merged -join "`n")
 
